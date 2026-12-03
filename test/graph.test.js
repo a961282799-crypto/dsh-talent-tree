@@ -64,6 +64,17 @@ test('mergePlan does not mutate its input store', () => {
   assert.equal(JSON.stringify(store), before)
 })
 
+test('punctuation distinguishes concepts and a same-id rename can add LaTeX', () => {
+  const first = mergePlan(emptyStore(), validatePlan({ goal_id: 'cpp', nodes: [{ id: 'cpp', name: 'C++' }] }))
+  const known = recordMastery(first.store, { node_id: 'cpp', level: 1, evidence: 'understood pointers' }, 1000)
+  const second = mergePlan(known, validatePlan({ goal_id: 'csharp', nodes: [{ id: 'csharp', name: 'C#' }] }))
+  assert.equal(second.goal.id, 'csharp')
+  assert.equal(second.store.nodes.csharp.mastery, 0)
+  const plain = mergePlan(second.store, validatePlan({ goal_id: 'symbol', nodes: [{ id: 'symbol', name: 'x_k' }] }))
+  const math = mergePlan(plain.store, validatePlan({ goal_id: 'symbol', nodes: [{ id: 'symbol', name: '$x_k$' }] }))
+  assert.equal(math.store.nodes.symbol.name, '$x_k$')
+})
+
 test('snapshot states: lit, available frontier, locked; fading and weak', () => {
   let { store } = mergePlan(emptyStore(), validatePlan(lagrange))
   const day = 86_400_000

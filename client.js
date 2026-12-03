@@ -88,6 +88,27 @@ window.__ModuleLoader__.load({
       'prompt.refresh': '请用 techtree_view 刷新我的天赋树进度。',
       'prompt.resume': '请先用 techtree_view 打开我的「{goal}」天赋树（goal_id: {goalId}）。',
       'prompt.continue': '然后告诉我现在最适合学哪个知识点，并开始带我学。',
+      'prompt.return': '接着学「{name}」（{id}）。',
+      'prompt.returnQuestion': '直接接着问我这道未答完的题：{question}',
+      'today.title': '今日学习',
+      'today.start': '开始',
+      'today.review': '复习 {list}',
+      'today.learn': '新学 {list}',
+      'prompt.today': '今天的学习任务是：{plan}。有复习就先复习，再学新知识点。每次只问一题，等我答完再记录和继续。',
+      'edit.prerequisites': '编辑前置',
+      'edit.merge': '合并知识点',
+      'edit.search': '搜索知识点',
+      'edit.affected': '影响目标：{names}',
+      'edit.empty': '无',
+      'edit.save': '保存',
+      'edit.cancel': '取消',
+      'edit.select': '选择要保留的知识点',
+      'edit.confirm': '确认合并',
+      'edit.suggested': '查看建议合并',
+      'edit.mergeHelp': '「{from}」会并入选中的知识点，各目标会引用保留的点。',
+      'edit.undo': '撤销合并',
+      'edit.undoTitle': '撤销「{from}」并入「{into}」',
+      'edit.failed': '操作失败',
       'flag.recommended': '推荐',
       'action.route': '按路线学',
       'action.skip': '跳级挑战',
@@ -185,6 +206,27 @@ window.__ModuleLoader__.load({
       'prompt.refresh': 'Please refresh my talent tree progress with techtree_view.',
       'prompt.resume': 'First open my "{goal}" talent tree with techtree_view (goal_id: {goalId}).',
       'prompt.continue': 'Then tell me which point is best to learn now and start teaching me.',
+      'prompt.return': 'Pick up at "{name}" ({id}). ',
+      'prompt.returnQuestion': 'Ask me this unfinished question again: {question}',
+      'today.title': 'Today’s study',
+      'today.start': 'Start',
+      'today.review': 'Review {list}',
+      'today.learn': 'Learn {list}',
+      'prompt.today': 'My study plan is: {plan}. Review due points first, then teach the new point. Ask one question at a time and wait for my answer before recording progress and continuing.',
+      'edit.prerequisites': 'Edit prerequisites',
+      'edit.merge': 'Merge point',
+      'edit.search': 'Find a knowledge point',
+      'edit.affected': 'Affected goals: {names}',
+      'edit.empty': 'None',
+      'edit.save': 'Save',
+      'edit.cancel': 'Cancel',
+      'edit.select': 'Choose the point to keep',
+      'edit.confirm': 'Confirm merge',
+      'edit.suggested': 'Review suggested merge',
+      'edit.mergeHelp': '“{from}” will be merged into the selected point. Goals will refer to the point you keep.',
+      'edit.undo': 'Undo merge',
+      'edit.undoTitle': 'Undo merging “{from}” into “{into}”',
+      'edit.failed': 'Action failed',
       'flag.recommended': 'Next',
       'action.route': 'Follow the route',
       'action.skip': 'Skip-ahead challenge',
@@ -351,7 +393,17 @@ html.tt-grabbing,html.tt-grabbing *{-webkit-user-select:none!important;user-sele
 .tt-bar{height:5px;border-radius:3px;background:var(--tt-bg2);overflow:hidden}
 .tt-bar>i{display:block;height:100%;border-radius:3px;background:linear-gradient(90deg,var(--tt-bronze),var(--tt-gold))}
 .tt-note{font-size:11px;color:var(--tt-fg3)}
-.tt-main{display:flex;flex-direction:column;gap:12px;padding:18px 20px 20px;min-width:0;overflow:hidden}
+.tt-main{display:flex;flex-direction:column;gap:12px;padding:18px 20px 20px;min-width:0;overflow:hidden;position:relative}
+.tt-today,.tt-editor-actions{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+.tt-today{font-size:12px}
+.tt-today span{color:var(--tt-muted);flex:1}
+.tt-editor-backdrop{position:absolute;inset:0;z-index:50;display:grid;place-items:center;padding:16px;background:#14141f66}
+.tt-editor{width:min(460px,100%);max-height:100%;overflow:auto;padding:18px;border:1px solid var(--tt-line);border-radius:16px;background:var(--tt-bg);color:var(--tt-fg);display:grid;gap:10px}
+.tt-editor input,.tt-editor select{width:100%;padding:8px;border:1px solid var(--tt-line);border-radius:8px;color:inherit;background:var(--tt-bg);font:inherit}
+.tt-editor p{margin:0}
+.tt-editor-actions{justify-content:flex-end}
+.tt-editor-selection{display:flex;flex-wrap:wrap;gap:6px}
+.tt-action-error{color:var(--tt-fg);font-size:12px}
 @media (max-width:760px){.tt-page{grid-template-columns:1fr;grid-template-rows:auto minmax(0,1fr)}.tt-aside{border-right:none;border-bottom:1px solid var(--tt-line-soft);max-height:42%}}
 .tt-step{position:absolute;left:-9px;top:-9px;min-width:20px;height:20px;padding:0 5px;border-radius:999px;display:grid;place-items:center;font-size:11px;font-weight:800;color:#fff;background:var(--tt-brand);border:2px solid var(--tt-bg);box-shadow:0 2px 6px -1px color-mix(in srgb,var(--tt-brand) 60%,transparent);z-index:2}
 .tt-on-route{border-color:var(--tt-brand);border-style:solid;box-shadow:0 0 0 3px color-mix(in srgb,var(--tt-brand) 22%,transparent)}
@@ -1092,6 +1144,7 @@ span.tt-link-goal{cursor:default}
     function rememberSnapshot(snapshot) {
       if (!snapshot || !Array.isArray(snapshot.nodes) || !Array.isArray(snapshot.goals)) return
       const current = library()
+      if (current.source === 'host') return
       const goals = Object.assign({}, current.goals)
       let changed = false
       snapshot.goals.forEach(goal => {
@@ -1099,8 +1152,9 @@ span.tt-link-goal{cursor:default}
         const nodes = closure(snapshot.nodes, goal.id)
         if (nodes.length === 0) return
         const previous = goals[goal.id]
-        if (previous && JSON.stringify(previous.nodes) === JSON.stringify(nodes) && previous.goal.name === goal.name) return
-        goals[goal.id] = { goal: { id: goal.id, name: goal.name }, nodes, at: Date.now() }
+        const at = snapshot.at || 0
+        if (previous && (previous.at > at || (JSON.stringify(previous.nodes) === JSON.stringify(nodes) && previous.goal.name === goal.name))) return
+        goals[goal.id] = { goal: { id: goal.id, name: goal.name }, nodes, at }
         changed = true
       })
       if (!changed) return
@@ -1111,15 +1165,17 @@ span.tt-link-goal{cursor:default}
 
     /** Replace the cached map with the Host's copy; listeners hear only real changes. */
     function applyHostLibrary(data) {
-      if (!data || !Array.isArray(data.goals)) return
+      if (!data || !Array.isArray(data.goals)) throw new Error('Invalid talent tree response')
       const goals = {}
       data.goals.forEach(e => {
         if (e && e.goal && typeof e.goal.id === 'string' && Array.isArray(e.nodes) && e.nodes.length) {
-          goals[e.goal.id] = { goal: { id: e.goal.id, name: e.goal.name }, nodes: e.nodes, at: e.at || 0 }
+          goals[e.goal.id] = { goal: { id: e.goal.id, name: e.goal.name }, nodes: e.nodes, at: e.at || 0, ...(e.resume ? { resume: e.resume } : {}) }
         }
       })
-      if (JSON.stringify(goals) === JSON.stringify(library().goals)) return
-      libraryCache = { goals }
+      const points = Array.isArray(data.points) ? data.points : null
+      const next = { source: 'host', goals, points, suggestions: data.suggestions ?? {}, undo: data.undo ?? null }
+      if (JSON.stringify(next) === JSON.stringify(library())) return
+      libraryCache = next
       try { localStorage.setItem(LIBRARY_KEY, JSON.stringify(libraryCache)) } catch {}
       libraryListeners.forEach(fn => fn())
     }
@@ -1570,7 +1626,7 @@ span.tt-link-goal{cursor:default}
             h('span', null, h(Rich, { text: g.meaning }))))) : null) : null)
     }
 
-    function Detail({ t, node, nodes, onJump, onClose, act, now, routeIds, alsoIn, onOpenGoal, onMerge }) {
+    function Detail({ t, node, nodes, onJump, onClose, act, now, routeIds, alsoIn, onOpenGoal, onMerge, onEditPrerequisites }) {
       const byId = Object.fromEntries(nodes.map(n => [n.id, n]))
       const state = stateOf(node, byId)
       const unlocks = nodes.filter(n => n.prerequisites.includes(node.id))
@@ -1656,7 +1712,8 @@ span.tt-link-goal{cursor:default}
           alsoIn.map(g => onOpenGoal
             ? h('button', { key: g.id, type: 'button', className: 'tt-link tt-link-goal', onClick: () => onOpenGoal(g) }, h(FlagIcon), h(Rich, { text: g.name }))
             : h('span', { key: g.id, className: 'tt-link tt-link-goal' }, h(FlagIcon), h(Rich, { text: g.name })))) : null,
-        onMerge ? h('button', { type: 'button', className: 'tt-merge-link', onClick: () => onMerge(node) }, t('merge.open')) : null,
+        onEditPrerequisites ? h('button', { type: 'button', className: 'tt-merge-link', onClick: () => onEditPrerequisites(node) }, t('edit.prerequisites')) : null,
+        onMerge ? h('button', { type: 'button', className: 'tt-merge-link', onClick: () => onMerge(node) }, onEditPrerequisites ? t('edit.merge') : t('merge.open')) : null,
         h('div', { className: 'tt-actions' }, actions))
     }
 
@@ -1695,7 +1752,7 @@ span.tt-link-goal{cursor:default}
     }
 
     /** Tree canvas with legend, tools, the selected node's card and toasts. */
-    function Stage({ t, title, nodes, goalIds, act, fitKey, alsoInOf, onOpenGoal, onMerge, fab, camera: cameraOut, shared, overview }) {
+    function Stage({ t, title, nodes, goalIds, act, fitKey, alsoInOf, onOpenGoal, onMerge, onEditPrerequisites, fab, camera: cameraOut, shared, overview }) {
       const [selected, setSelected] = useState(null)
       const [hover, setHover] = useState(null)
       const camera = useRef(null)
@@ -1754,7 +1811,7 @@ span.tt-link-goal{cursor:default}
             legend,
             toasts.length ? h('div', { className: 'tt-overlay tt-toasts', role: 'status' }, toasts.map(x => h('div', { key: x.id, className: `tt-toast tt-toast-${x.kind}` }, x.kind === 'lit' ? h(StarIcon) : x.kind === 'unlock' ? h(SparkIcon, { size: 15 }) : null, x.text))) : null,
             current
-              ? h(Detail, { key: current.id, t, node: current, nodes, onJump: jump, onClose: () => setSelected(null), act, now, routeIds, alsoIn: alsoInOf ? alsoInOf(current.id) : null, onOpenGoal, onMerge })
+              ? h(Detail, { key: current.id, t, node: current, nodes, onJump: jump, onClose: () => setSelected(null), act, now, routeIds, alsoIn: alsoInOf ? alsoInOf(current.id) : null, onOpenGoal, onMerge, onEditPrerequisites })
               : h(React.Fragment, null,
                 h('div', { className: 'tt-overlay tt-hint' + (fab ? ' tt-hint-left' : '') }, t('view.hint')),
                 fab ? h('div', { className: 'tt-overlay tt-fab' }, fab) : null)),
@@ -1836,16 +1893,32 @@ span.tt-link-goal{cursor:default}
     /** Live copy of the learner's whole map, read from the Host; falls back to the cache. */
     function useHostLibrary() {
       const [sync, setSync] = useState({ status: 'loading', at: 0 })
+      const sequence = useRef(0)
       const load = useCallback(async () => {
+        const id = ++sequence.current
         try {
           const response = await fetch(new URL(LIBRARY_ROUTE, document.baseURI).href, { credentials: 'same-origin', cache: 'no-store', headers: { accept: 'application/json' } })
           if (!response.ok) throw new Error(`HTTP ${response.status}`)
-          applyHostLibrary(await response.json())
+          const data = await response.json()
+          if (id !== sequence.current) return
+          applyHostLibrary(data)
           setSync({ status: 'ok', at: Date.now() })
         } catch {
-          setSync(s => ({ status: 'offline', at: s.at }))
+          if (id === sequence.current) setSync(s => ({ status: 'offline', at: s.at }))
         }
       }, [])
+      const mutate = async action => {
+        const response = await fetch(new URL(LIBRARY_ROUTE, document.baseURI).href, {
+          method: 'POST', credentials: 'same-origin',
+          headers: { 'content-type': 'application/json', 'x-techtree-action': '1' },
+          body: JSON.stringify(action),
+        })
+        const data = await response.json()
+        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`)
+        sequence.current++
+        applyHostLibrary(data)
+        setSync({ status: 'ok', at: Date.now() })
+      }
       useEffect(() => {
         if (typeof fetch !== 'function' || typeof document === 'undefined') return undefined
         load()
@@ -1855,12 +1928,71 @@ span.tt-link-goal{cursor:default}
         document.addEventListener('visibilitychange', onFocus)
         const timer = setInterval(() => { if (visible()) load() }, LIBRARY_POLL_MS)
         return () => {
+          sequence.current++
           window.removeEventListener('focus', onFocus)
           document.removeEventListener('visibilitychange', onFocus)
           clearInterval(timer)
         }
       }, [load])
-      return { sync, reload: load }
+      return { sync, reload: load, mutate }
+    }
+
+    function Today({ t, nodes, goals, now, start }) {
+      const due = reviewQueue(nodes, now).slice(0, 2)
+      const byId = Object.fromEntries(nodes.map(node => [node.id, node]))
+      const next = goals.flatMap(goal => learningRoute(nodes, goal.id))
+        .find(id => stateOf(byId[id], byId) === 'available' && !due.some(n => n.id === id))
+      const newPoint = next ? byId[next] : undefined
+      const items = withIds => [
+        due.length ? fill(t('today.review'), { list: due.map(n => withIds ? `${richToPlain(n.name)} (${n.id})` : richToPlain(n.name)).join(' · ') }) : '',
+        newPoint ? fill(t('today.learn'), { list: withIds ? `${richToPlain(newPoint.name)} (${newPoint.id})` : richToPlain(newPoint.name) }) : '',
+      ].filter(Boolean).join(' / ')
+      if (!due.length && !newPoint) return null
+      return h('div', { className: 'tt-today' },
+        h('b', null, t('today.title')), h('span', null, items(false)),
+        h('button', { className: 'tt-btn', type: 'button', onClick: () => start(fill(t('prompt.today'), { plan: items(true) })) }, t('today.start')))
+    }
+
+    function NodeEditor({ t, mode, node, points, affected, suggestion, busy, error, onSave, onClose }) {
+      const merging = mode === 'merge'
+      const [selected, setSelected] = useState(() => merging ? [] : [...node.prerequisites])
+      const [choice, setChoice] = useState(() => merging && points.some(point => point.id === suggestion?.into) ? suggestion.into : '')
+      const [query, setQuery] = useState('')
+      const pointName = id => points.find(point => point.id === id)?.name || id
+      const filters = query.trim().toLowerCase()
+      const options = points.filter(point => point.id !== node.id && !selected.includes(point.id)
+        && (point.id === choice || `${point.name} ${point.id}`.toLowerCase().includes(filters)))
+      const title = t(merging ? 'edit.merge' : 'edit.prerequisites')
+      return h('div', { className: 'tt-editor-backdrop' },
+        h('form', {
+          className: 'tt-editor', role: 'dialog', 'aria-modal': true, 'aria-label': title,
+          onKeyDown: event => { if (event.key === 'Escape' && !busy) onClose() },
+          onSubmit: event => {
+            event.preventDefault()
+            if (busy || (merging && !choice)) return
+            onSave(merging ? { type: 'merge', from: node.id, into: choice }
+              : { type: 'prerequisites', id: node.id, prerequisites: selected, expected: node.prerequisites })
+          },
+        },
+        h('strong', null, title), h('p', null, h(Rich, { text: node.name })),
+        h('p', null, fill(t('edit.affected'), { names: affected.map(g => g.name).join(' · ') || t('edit.empty') })),
+        merging ? h('p', null, fill(t('edit.mergeHelp'), { from: richToPlain(node.name) })) : h('div', { className: 'tt-editor-selection' },
+          selected.map(id => h('button', { key: id, type: 'button', className: 'tt-link', disabled: busy, onClick: () => setSelected(ids => ids.filter(value => value !== id)) }, pointName(id), ' ×'))),
+        h('input', { type: 'search', autoFocus: true, 'aria-label': t('edit.search'), placeholder: t('edit.search'), value: query, disabled: busy, onChange: event => setQuery(event.target.value) }),
+        h('select', {
+          value: choice, disabled: busy, 'aria-label': t(merging ? 'edit.select' : 'edit.prerequisites'),
+          onChange: event => {
+            const id = event.target.value
+            if (merging) setChoice(id)
+            else if (id) setSelected(ids => [...ids, id])
+          },
+        }, h('option', { value: '' }, t(merging ? 'edit.select' : 'edit.search')),
+        options.map(point => h('option', { key: point.id, value: point.id }, `${point.name} (${point.id})`))),
+        merging && choice && choice === suggestion?.into ? h('p', null, suggestion.reason) : null,
+        error ? h('p', { role: 'alert', className: 'tt-action-error' }, error) : null,
+        h('div', { className: 'tt-editor-actions' },
+          h('button', { type: 'button', className: 'tt-btn', disabled: busy, onClick: onClose }, t('edit.cancel')),
+          h('button', { type: 'submit', className: 'tt-btn tt-btn-primary', disabled: busy || (merging && !choice) }, t(merging ? 'edit.confirm' : 'edit.save')))))
     }
 
     const MAP_ID = '__map__'
@@ -1869,14 +2001,25 @@ span.tt-link-goal{cursor:default}
     function MainPage(props) {
       const t = props.t || boundT
       const lib = useLibrary()
-      const { sync, reload } = useHostLibrary()
+      const { sync, reload, mutate } = useHostLibrary()
       const entries = Object.values(lib.goals).sort((a, b) => b.at - a.at)
       const [picked, setPicked] = useState(null)
+      const [editor, setEditor] = useState(null)
+      const [busy, setBusy] = useState(false)
+      const [error, setError] = useState('')
+      const saving = useRef(false)
       const showMap = picked === MAP_ID && entries.length > 1
       const entry = showMap ? null : entries.find(e => e.goal.id === picked) || entries[0] || null
       const start = text => props.startSession(text)
       const resumeIn = goal => text => start(`${fill(t('prompt.resume'), { goal: goal.name, goalId: goal.id })}${text}`)
       const resume = text => resumeIn(entry.goal)(text)
+      const returnToStudy = () => {
+        const checkpoint = entry.resume
+        const node = checkpoint && entry.nodes.find(n => n.id === checkpoint.nodeId)
+        if (node && props.openSession?.(checkpoint.sessionId)) return
+        const text = node ? fill(t('prompt.return'), { name: richToPlain(node.name), id: node.id }) : t('prompt.continue')
+        resume(text + (node && checkpoint.question ? fill(t('prompt.returnQuestion'), { question: checkpoint.question }) : ''))
+      }
       const now = Date.now()
       const entryId = showMap ? MAP_ID : entry ? entry.goal.id : ''
       const byNode = useMemo(() => goalsByNode(Object.values(lib.goals)), [lib])
@@ -1884,7 +2027,26 @@ span.tt-link-goal{cursor:default}
       const sharedCount = Object.values(shared).filter(n => n > 1).length
       const allNodes = useMemo(() => mapNodes(Object.values(lib.goals)), [lib])
       const goalIds = useMemo(() => new Set(entryId === MAP_ID ? Object.keys(lib.goals) : entryId ? [entryId] : []), [entryId, lib])
-      const onMerge = node => start(mergePrompt(t, node))
+      const canEdit = sync.status === 'ok' && Boolean(lib.points)
+      const openEditor = mode => node => { setError(''); setEditor({ mode, node }) }
+      const onMerge = canEdit ? openEditor('merge') : undefined
+      const onEditPrerequisites = canEdit ? openEditor('prerequisites') : undefined
+      const suggestedPoint = canEdit && lib.points.find(point => Object.hasOwn(lib.suggestions ?? {}, point.id))
+      const save = async action => {
+        if (saving.current) return
+        saving.current = true
+        setBusy(true)
+        setError('')
+        try {
+          await mutate(action)
+          setEditor(null)
+        } catch (problem) {
+          setError(`${t('edit.failed')} · ${problem.message}`)
+        } finally {
+          saving.current = false
+          setBusy(false)
+        }
+      }
       const onOpenGoal = g => setPicked(g.id)
       // On the map, study a point in the conversation of a goal that contains it.
       const mapAct = (text, node) => {
@@ -1918,20 +2080,22 @@ span.tt-link-goal{cursor:default}
       if (showMap) {
         main = h(React.Fragment, null,
           h(Hero, { t, title: t('map.title'), nodes: allNodes, onReview: due => start(reviewPrompt(t, due)) }),
+          h(Today, { t, nodes: allNodes, goals: entries.map(e => e.goal), now, start }),
           h('div', { className: 'tt-map-hint' }, t('map.hint')),
           h(Stage, {
             key: MAP_ID, t, title: t('map.title'), nodes: allNodes, goalIds, act: mapAct, fitKey: `map:${allNodes.length}:${entries.length}`,
-            alsoInOf: id => byNode[id] || [], onOpenGoal, onMerge, shared, overview: true,
+            alsoInOf: id => byNode[id] || [], onOpenGoal, onMerge, onEditPrerequisites, shared, overview: true,
           }))
       } else if (entry) {
         main = h(React.Fragment, null,
           h(Hero, {
             t, title: entry.goal.name, nodes: entry.nodes, onReview: due => resume(reviewPrompt(t, due)),
-            extra: h('button', { type: 'button', className: 'tt-btn tt-btn-primary', onClick: () => resume(t('prompt.continue')) }, t('action.continue')),
+            extra: h('button', { type: 'button', className: 'tt-btn tt-btn-primary', onClick: returnToStudy, title: entry.resume?.question }, t('action.continue')),
           }),
+          h(Today, { t, nodes: entry.nodes, goals: [entry.goal], now, start: resume }),
           h(Stage, {
             key: entry.goal.id, t, title: entry.goal.name, nodes: entry.nodes, goalIds, act: resume, fitKey: `${entry.goal.id}:${entry.nodes.length}`,
-            alsoInOf: id => (byNode[id] || []).filter(g => g.id !== entry.goal.id), onOpenGoal, onMerge,
+            alsoInOf: id => (byNode[id] || []).filter(g => g.id !== entry.goal.id), onOpenGoal, onMerge, onEditPrerequisites,
           }))
       } else {
         main = h(Empty, { t, body: t('library.empty') })
@@ -1948,8 +2112,20 @@ span.tt-link-goal{cursor:default}
           entries.length === 0
             ? h('div', { className: 'tt-note' }, t('library.empty'))
             : h('div', { className: 'tt-lib' }, mapItem, entries.map(libItem)),
-          sync.status === 'offline' && entries.length ? h('div', { className: 'tt-note' }, t('library.note')) : null),
-        h('main', { className: 'tt-main' }, main))
+          sync.status === 'offline' && entries.length ? h('div', { className: 'tt-note' }, t('library.note')) : null,
+          suggestedPoint ? h('button', {
+            type: 'button', className: 'tt-btn', disabled: busy,
+            onClick: () => onMerge(suggestedPoint),
+          }, t('edit.suggested')) : null,
+          canEdit && lib.undo ? h('button', {
+            type: 'button', className: 'tt-btn', disabled: busy, title: fill(t('edit.undoTitle'), lib.undo),
+            onClick: () => save({ type: 'undoMerge', id: lib.undo.id }),
+          }, t('edit.undo')) : null,
+          !editor && error ? h('p', { className: 'tt-action-error', role: 'alert' }, error) : null),
+        h('main', { className: 'tt-main' }, main, editor && lib.points ? h(NodeEditor, {
+          key: `${editor.mode}:${editor.node.id}`, t, ...editor, points: lib.points, affected: byNode[editor.node.id] || [],
+          suggestion: lib.suggestions?.[editor.node.id], busy, error, onSave: save, onClose: () => { setError(''); setEditor(null) },
+        }) : null))
     }
 
     function TreeTitle({ useTabInfo }) {
@@ -1990,6 +2166,11 @@ span.tt-link-goal{cursor:default}
           const ws = workspace()
           if (ws && typeof ws.startSession === 'function') ws.startSession(undefined, { prompt, whenDraftExists: 'replace' })
         }
+        const openSession = id => {
+          const ws = workspace()
+          if (typeof id !== 'string' || typeof ws?.openSession !== 'function') return false
+          try { ws.openSession(id); return true } catch { return false }
+        }
         ctx.effect(() => ctx.sidebarRightTabs.register({
           id: PLUGIN_ID,
           kind: KIND,
@@ -2020,7 +2201,7 @@ span.tt-link-goal{cursor:default}
         )))
         // Left Sidebar entry "天赋树" and the main panel it opens.
         ctx.effect(() => ctx.slots.inject('main', () => ctx.slots.register(
-          { name: 'main', key: PLUGIN_ID, locale: NS, inject: () => ({ startSession }) },
+          { name: 'main', key: PLUGIN_ID, locale: NS, inject: () => ({ startSession, openSession }) },
           MainPage,
         )))
         ctx.effect(() => ctx.slots.inject('sidebar.panellist', () => ctx.slots.register(

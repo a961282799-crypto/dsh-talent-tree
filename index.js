@@ -1,19 +1,20 @@
 /**
  * Host half of the learning talent tree.
  *
- * - Three model tools: techtree_plan, techtree_record, techtree_view.
+ * - Model tools for planning, teaching, review and merge suggestions.
  * - A personal knowledge map shared by every session, kept as one JSON file.
  * - Every tool result carries the session's complete tree snapshot in its
  *   presentation meta; the `techtree` session projection folds those results,
  *   so the sidebar view replays, resumes and forks with the session log.
  * - A static system-prompt section with the tutoring rules.
  */
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { join } from 'node:path'
 import {
-  GLOSSARY_MAX, HOOK_MAX, NODE_TYPES, buildLibrary, buildSnapshot, describeSnapshot, emptyStore, likelyDuplicates, mapDigest, mergeNodes, mergePlan, recordMastery, rememberGoal, validatePlan,
+  GLOSSARY_MAX, HOOK_MAX, NODE_TYPES, buildLibrary, buildSnapshot, closure, describeSnapshot, goalsOf, likelyDuplicates, mapDigest, mergeNodes, mergePlan, mergeWithUndo, recordMastery, rememberGoal, replacePrerequisites, undoMerge, validatePlan,
 } from './graph.js'
+import { createStore } from './store.js'
 
 export const name = 'dsh-talent-tree'
 export const inject = ['tools', 'systemPrompt', 'sessionProjections']
@@ -36,7 +37,7 @@ When the learner wants to learn or understand something (e.g. "我想学会拉�
 1. Ask at most two quick diagnostic questions only if the right depth is unclear; otherwise plan right away.
 2. Call techtree_plan with the goal and the knowledge points needed to truly understand it, each with its direct prerequisites: concepts, theorems, methods and the key proof ideas or tricks (for example "constructing an auxiliary function"). Go 2-4 layers deep, stopping at material a student at the learner's level surely knows. A prerequisite must be strictly more basic than the node that needs it.
 3. REUSE EXISTING POINTS. Before planning, call techtree_view with map=true: it lists every point the learner already has (id, name, mastery). Whenever a point you would add is the same knowledge as a listed point — even under a different wording ("导数定义" = "导数的定义", "泰勒展开" = "泰勒公式") — use that point's exact id and name instead of creating a new one, so the learner never has to learn it twice. Only create a new point for genuinely different knowledge ("方差" is not "协方差").
-4. If techtree_plan reports possible duplicates, decide for each pair: same knowledge → call techtree_merge (from the new id into the existing id); different → leave both. If you notice any two points in the map that are the same knowledge, merge them the same way.
+4. If techtree_plan reports possible duplicates, only suggest merging pairs that mean the same knowledge using techtree_merge. The learner can review and confirm in the left talent-tree panel.
 5. Tell the learner which points are learnable now (mention points already lit from other goals) and suggest where to start. Do not restate the whole tree.
 
 Every node gets a "hook": the single most intriguing formula, idea or question about it — the thing that makes a learner want to open it (e.g. "$e^{i\\pi}+1=0$：五个最重要的数为什么能凑成一个等式？", "为什么点积大就说明两个向量'像'？"). One line, concrete, surprising.
@@ -47,6 +48,7 @@ Math notation: in node names, summaries, hooks and replies write every formula a
 
 ## Teaching
 Teach in small steps. Each reply covers one idea and ends with exactly one question for the learner; then stop and wait for their answer.
+- Before presenting a learning or review question for a point in the current tree, call techtree_checkpoint with the exact question you will ask and the point's ID. Continue from the saved question if the learner returns to this conversation.
 - Starting a node: open with its hook, build intuition with a concrete example, then give the precise statement. Mention the classic pitfall when there is one.
 - Check questions must make the learner produce something: explain in their own words, compute a small case, predict what happens, give an example or counterexample, or say why a step is needed. No yes/no questions, no questions that hint at their own answer, and never reveal the answer in the same reply.
 - Grading an answer: compare it with the key points. Say precisely what is right and what is missing or wrong. Never call a wrong or incomplete answer correct, and do not pad with praise. If it is partly right, ask a follow-up aimed at the missing part.
@@ -107,23 +109,45 @@ export function apply(ctx, config = {}) {
       return []
     }
     if (!current?.mergedInto) return goals
-    const resolve = id => { let x = id; for (let i = 0; i < 20 && current.mergedInto[x]; i++) x = current.mergedInto[x]; return x }
-    return goals.map(g => ({ ...g, id: resolve(g.id) })).filter((g, i, all) => all.findIndex(x => x.id === g.id) === i)
+    return goals.map(g => ({ ...g, id: liveId(current, g.id) })).filter((g, i, all) => all.findIndex(x => x.id === g.id) === i)
   }
   /** Recent level raises, for the one-step-per-check rule. */
   let recentRaises = []
 
-  // Optional: the web/desktop connection serves an authenticated GET under /api.
+  // Optional: the web/desktop connection serves authenticated routes under /api.
   // Absent in headless runs, so it is injected on demand rather than required.
   if (typeof ctx.inject === 'function') {
     ctx.inject(['connection'], scope => {
       scope.effect(() => scope.connection.fetch.register({
         path: LIBRARY_PATH,
-        methods: ['GET'],
+        methods: ['GET', 'POST'],
         requestBody: 'buffered',
-        fetch: async () => new Response(JSON.stringify(buildLibrary(await store.read(), Date.now())), {
-          headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
-        }),
+        fetch: async request => {
+          if (request?.method !== 'POST') return json(buildLibrary(await store.read(), Date.now()))
+          if (request.headers.get('x-techtree-action') !== '1'
+            || !request.headers.get('content-type')?.startsWith('application/json')
+            || request.headers.get('sec-fetch-site') === 'cross-site') {
+            return json({ error: 'Expected a same-origin talent tree action' }, 403)
+          }
+          try {
+            const action = await request.json()
+            const state = await store.update(current => {
+              switch (action?.type) {
+                case 'prerequisites':
+                  return replacePrerequisites(current, action.id, action.prerequisites, action.expected)
+                case 'merge':
+                  return mergeWithUndo(current, action.from, action.into, randomUUID())
+                case 'undoMerge':
+                  return undoMerge(current, action.id)
+                default:
+                  throw new Error('Unknown talent tree action')
+              }
+            })
+            return json(buildLibrary(state, Date.now()))
+          } catch (error) {
+            return json({ error: error.message }, 400)
+          }
+        },
       }), `techtree: ${LIBRARY_PATH}`)
     })
   }
@@ -188,7 +212,7 @@ export function apply(ctx, config = {}) {
       if (known.length) notes.push(`Already lit from earlier study: ${known.join(', ')}`)
       const dupes = likelyDuplicates(next, outcome.added)
       if (dupes.length) {
-        notes.push(`Possible duplicates of points already in the map (new -> existing). If a pair is the same knowledge, call techtree_merge with from_id = the new id and into_id = the existing id; if not, ignore it:\n${dupes.map(d => `- ${d.id} "${d.name}" -> ${d.existingId} "${d.existingName}"`).join('\n')}`)
+        notes.push(`Possible duplicates of points already in the map (new -> existing). Use techtree_merge to suggest merging points that mean the same knowledge; the learner confirms in the left panel:\n${dupes.map(d => `- ${d.id} "${d.name}" -> ${d.existingId} "${d.existingName}"`).join('\n')}`)
       }
       return { text: [`Planned "${outcome.goal.name}": ${outcome.added.length} new, ${outcome.merged.length} reused.`, ...notes, describeSnapshot(snapshot, Date.now())].join('\n'), snapshot }
     },
@@ -226,7 +250,14 @@ export function apply(ctx, config = {}) {
           }
           raised = true
         }
-        return recordMastery(current, args, now)
+        const updated = recordMastery(current, args, now)
+        const study = { ...updated.study }
+        for (const [id, checkpoint] of Object.entries(study)) {
+          if (checkpoint.sessionId === sessionId(exec) && liveId(current, checkpoint.nodeId) === args.node_id) {
+            study[id] = { ...checkpoint, question: undefined }
+          }
+        }
+        return { ...updated, study }
       })
       const node = next.nodes[args.node_id]
       if (raised) recentRaises.push({ id: node.id, at: now })
@@ -240,7 +271,7 @@ export function apply(ctx, config = {}) {
 
   register({
     name: 'techtree_merge',
-    description: 'Merge two knowledge points that are the same knowledge under different names, so the learner learns it once. The learner keeps the better mastery; every tree, prerequisite and goal that used from_id now uses into_id. Use it for duplicates reported by techtree_plan or spotted with techtree_view map=true. Never merge points that are merely related.',
+    description: 'Suggest merging two equivalent points. The learner reviews and confirms in the left talent-tree panel. Never suggest merging points that are merely related.',
     parameters: {
       type: 'object',
       properties: {
@@ -251,20 +282,44 @@ export function apply(ctx, config = {}) {
       required: ['from_id', 'into_id', 'reason'],
     },
     async execute(args, exec) {
-      let from
+      const { from_id: from, into_id: into, reason } = args ?? {}
+      if (typeof reason !== 'string' || !reason.trim()) throw new Error('Explain why these points represent the same knowledge')
       const next = await store.update(current => {
-        from = current.nodes[args?.from_id]
-        const merged = mergeNodes(current, args?.from_id, args?.into_id)
-        // Remember the move so goals saved in other conversations still resolve.
-        return { ...merged, mergedInto: { ...(current.mergedInto ?? {}), [args.from_id]: args.into_id } }
+        if (!Object.hasOwn(current.nodes, from) || !Object.hasOwn(current.nodes, into)) throw new Error('Choose two existing knowledge points')
+        mergeNodes(current, from, into) // Validate the suggested change without applying it.
+        return { ...current, mergeSuggestions: { ...current.mergeSuggestions, [from]: { into, reason: reason.trim().slice(0, 500) } } }
       })
-      const kept = next.nodes[args.into_id]
       const goals = sessionGoals(exec, next)
-      const now = Date.now()
-      const snapshot = goals.length ? buildSnapshot(next, goals, now) : null
-      const text = [`Merged "${from.name}" (${from.id}) into "${kept.name}" (${kept.id}); mastery is now ${kept.mastery ?? 0}. Use ${kept.id} from now on.`,
-        snapshot ? describeSnapshot(snapshot, now) : ''].filter(Boolean).join('\n')
-      return { text, snapshot }
+      const snapshot = goals.length ? buildSnapshot(next, goals, Date.now()) : null
+      return { text: `Suggested merging "${next.nodes[from].name}" into "${next.nodes[into].name}". Ask the learner to review it in the left panel.`, snapshot }
+    },
+  })
+
+  register({
+    name: 'techtree_checkpoint',
+    description: 'Save the current question exactly as you will present it so the learner can return to this conversation and continue.',
+    parameters: {
+      type: 'object',
+      properties: {
+        node_id: { type: 'string' },
+        question: { type: 'string', maxLength: 2000 },
+      },
+      required: ['node_id', 'question'],
+    },
+    async execute(args, exec) {
+      const id = sessionId(exec)
+      const question = typeof args?.question === 'string' ? args.question.trim().slice(0, 2000) : ''
+      if (!id || !question) throw new Error('A live conversation and a question are required')
+      await store.update(current => {
+        const nodeId = liveId(current, args.node_id)
+        const remembered = new Set(goalsOf(current).map(goal => goal.id))
+        const goals = sessionGoals(exec, current).filter(goal => remembered.has(goal.id) && closure(current, [goal.id]).has(nodeId))
+        if (!goals.length) throw new Error('Open or plan a goal containing this point before saving the question')
+        const study = { ...current.study }
+        for (const goal of goals) study[goal.id] = { nodeId, sessionId: id, question, at: Date.now() }
+        return { ...current, study }
+      })
+      return { text: 'Question saved. Present it to the learner now.', snapshot: null }
     },
   })
 
@@ -286,8 +341,9 @@ export function apply(ctx, config = {}) {
         ? `The learner's knowledge map, as "id · name · mastery 0-3" (w = weak). Reuse these ids for the same knowledge:\n${digest || '(empty: nothing planned yet)'}`
         : ''
       if (typeof args?.goal_id === 'string') {
-        const node = current.nodes[args.goal_id]
-        if (node === undefined) throw new Error(`unknown node "${args.goal_id}"`)
+        const id = liveId(current, args.goal_id)
+        if (!Object.hasOwn(current.nodes, id)) throw new Error(`unknown node "${args.goal_id}"`)
+        const node = current.nodes[id]
         goals = upsertGoal(goals, { id: node.id, name: node.name })
       }
       if (goals.length === 0) {
@@ -336,35 +392,23 @@ function parseSnapshotOrNull(value) {
   return value
 }
 
-/** The personal knowledge map: one JSON file, writes serialized and atomic. */
-function createStore(file) {
-  let cache
-  let chain = Promise.resolve()
-  const load = async () => {
-    if (cache !== undefined) return cache
-    try {
-      const parsed = JSON.parse(await readFile(file, 'utf8'))
-      cache = parsed && typeof parsed.nodes === 'object' ? parsed : emptyStore()
-    } catch (error) {
-      if (error?.code !== 'ENOENT') throw new Error(`cannot read talent tree data at ${file}: ${error.message}`)
-      cache = emptyStore()
-    }
-    return cache
+function sessionId(exec) {
+  const id = exec?.agent?.id ?? exec?.agent?.session?.id
+  return typeof id === 'string' && id ? id : null
+}
+
+function liveId(store, id) {
+  const seen = new Set()
+  while (Object.hasOwn(store.mergedInto ?? {}, id) && !seen.has(id)) {
+    seen.add(id)
+    id = store.mergedInto[id]
   }
-  return {
-    read: () => chain.then(load),
-    update(change) {
-      const run = chain.then(async () => {
-        const next = change(await load())
-        await mkdir(dirname(file), { recursive: true })
-        const tmp = `${file}.${process.pid}.tmp`
-        await writeFile(tmp, JSON.stringify(next, null, 1), 'utf8')
-        await rename(tmp, file)
-        cache = next
-        return next
-      })
-      chain = run.catch(() => {})
-      return run
-    },
-  }
+  return id
+}
+
+function json(body, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+  })
 }

@@ -33,9 +33,9 @@ export function hasPlainMath(text) {
 
 const hasMath = text => typeof text === 'string' && /\$[^$]+\$/.test(text)
 
-/** Collapse a display name for duplicate detection: case, spaces and punctuation ignored. */
+/** Preserve punctuation and operators that distinguish concepts such as C++ and C#. */
 export function normalizeName(name) {
-  return String(name).toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '')
+  return String(name).normalize('NFC').trim().replace(/\s+/gu, ' ')
 }
 
 /** An empty knowledge map. */
@@ -134,19 +134,23 @@ export function mergePlan(store, plan) {
   const nodes = { ...store.nodes }
   const byName = new Map()
   for (const node of Object.values(nodes)) {
-    byName.set(normalizeName(node.name), node.id)
-    for (const alias of node.aliases ?? []) byName.set(normalizeName(alias), node.id)
+    for (const name of [node.name, ...(node.aliases ?? [])]) {
+      const key = `${node.type}:${normalizeName(name)}`
+      const match = byName.get(key)
+      byName.set(key, match === undefined || match === node.id ? node.id : null)
+    }
   }
   // Map every planned id to the id it will live under.
   const remapped = {}
   for (const node of plan.nodes) {
     if (node.id in nodes) continue
-    const existing = byName.get(normalizeName(node.name))
-    if (existing !== undefined) remapped[node.id] = existing
+    const existing = byName.get(`${node.type}:${normalizeName(node.name)}`)
+    if (existing) remapped[node.id] = existing
   }
   const resolve = id => remapped[id] ?? id
   const plannedIds = new Set(plan.nodes.map(n => resolve(n.id)))
   for (const node of plan.nodes) {
+    if (nodes[resolve(node.id)]?.prerequisitesEdited) continue
     for (const p of node.prerequisites) {
       const target = resolve(p)
       if (!plannedIds.has(target) && !(target in nodes)) {
@@ -167,7 +171,7 @@ export function mergePlan(store, plan) {
       const aliases = new Set(old.aliases ?? [])
       // Same id: the plan may rename (e.g. to typeset a formula); the old name stays an alias.
       // Matched by name only: keep the existing name and remember the new spelling.
-      const renamed = node.id === id && normalizeName(node.name) !== normalizeName(old.name)
+      const renamed = node.id === id && node.name !== old.name
       if (normalizeName(node.name) !== normalizeName(old.name)) aliases.add(renamed ? old.name : node.name)
       nodes[id] = {
         ...old,
@@ -178,7 +182,7 @@ export function mergePlan(store, plan) {
         ...(node.hook || old.hook ? { hook: node.hook || old.hook } : {}),
         ...(node.glossary || old.glossary ? { glossary: node.glossary || old.glossary } : {}),
         est_minutes: old.est_minutes ?? node.est_minutes,
-        prerequisites: [...new Set([...old.prerequisites, ...prerequisites])],
+        prerequisites: old.prerequisitesEdited ? old.prerequisites : [...new Set([...old.prerequisites, ...prerequisites])],
         ...(aliases.size > 0 ? { aliases: [...aliases] } : {}),
       }
       merged.push(id)
@@ -327,9 +331,16 @@ export function buildLibrary(store, now) {
   return {
     version: 1,
     at: now,
+    revision: store.revision ?? 0,
+    points: Object.values(store.nodes).map(({ id, name }) => ({ id, name })),
+    suggestions: Object.fromEntries(Object.entries(store.mergeSuggestions ?? {})
+      .filter(([id, suggestion]) => Object.hasOwn(store.nodes, id) && Object.hasOwn(store.nodes, suggestion.into))),
+    undo: store.lastMerge?.undo ?? null,
     goals: goalsOf(store).map(goal => {
       const snapshot = buildSnapshot(store, [goal], now)
-      return { goal: snapshot.goals[0], nodes: snapshot.nodes, at: goal.at || now }
+      const study = store.study?.[goal.id]
+      const resume = study && snapshot.nodes.some(node => node.id === study.nodeId) ? study : undefined
+      return { goal: snapshot.goals[0], nodes: snapshot.nodes, at: goal.at || now, ...(resume ? { resume } : {}) }
     }),
   }
 }
@@ -338,7 +349,7 @@ export function buildLibrary(store, now) {
 
 /** A name reduced for fuzzy matching: normalized, minus filler characters that wording often adds. */
 function looseName(name) {
-  return normalizeName(String(name).replace(/\$[^$]*\$/g, m => m.replace(/\\[a-z]+/gi, ''))).replace(/[的之与和及]/g, '')
+  return normalizeName(String(name).replace(/\$[^$]*\$/g, m => m.replace(/\\[a-z]+/gi, ''))).toLowerCase().replace(/[\s\p{P}\p{S}的之与和及]+/gu, '')
 }
 
 function bigrams(s) {
@@ -465,4 +476,60 @@ export function mapDigest(store, limit = 400) {
 /** Goals (from the map's goal list) whose trees contain the node. */
 export function goalsContaining(store, nodeId) {
   return goalsOf(store).filter(g => closure(store, [g.id]).has(nodeId))
+}
+
+/** Replace one point's direct dependencies after the learner reviews the affected goals. */
+export function replacePrerequisites(store, id, prerequisites, expected) {
+  if (!Object.hasOwn(store.nodes, id)) throw new Error('Knowledge point no longer exists')
+  const node = store.nodes[id]
+  if (JSON.stringify(node.prerequisites) !== JSON.stringify(expected)) {
+    throw new Error('Prerequisites changed; reopen the editor to see the current list')
+  }
+  if (!Array.isArray(prerequisites) || prerequisites.some(p => typeof p !== 'string' || p === id || !Object.hasOwn(store.nodes, p))) {
+    throw new Error('Choose existing prerequisite points other than the point itself')
+  }
+  const nodes = { ...store.nodes, [id]: { ...node, prerequisites: [...new Set(prerequisites)], prerequisitesEdited: true } }
+  const cycle = findCycle(nodes)
+  if (cycle) throw new Error(`Prerequisites form a cycle: ${cycle.join(' -> ')}`)
+  return { ...store, nodes }
+}
+
+/** Keep the entries changed by the last confirmed merge so unrelated progress survives undo. */
+export function mergeWithUndo(store, fromId, intoId, undoId) {
+  if (!Object.hasOwn(store.nodes, fromId) || !Object.hasOwn(store.nodes, intoId)) throw new Error('Choose two existing knowledge points')
+  const next = mergeNodes(store, fromId, intoId)
+  // Flatten redirects so sessions keep resolving the surviving point after repeated merges.
+  next.mergedInto = Object.fromEntries(Object.entries(store.mergedInto ?? {}).map(([id, target]) => [id, target === fromId ? intoId : target]))
+  next.mergedInto[fromId] = intoId
+  const sections = ['nodes', 'goals', 'mergedInto']
+  const changes = sections.flatMap(section => {
+    const before = store[section] ?? {}
+    const after = next[section] ?? {}
+    return [...new Set([...Object.keys(before), ...Object.keys(after)])].flatMap(id => {
+      if (before[id] === after[id]) return []
+      return [{ section, id, before: Object.hasOwn(before, id) ? before[id] : null, after: Object.hasOwn(after, id) ? after[id] : null }]
+    })
+  })
+  if (store.hidden) changes.push({ section: 'hidden', before: store.hidden, after: next.hidden })
+  next.lastMerge = { undo: { id: undoId, from: store.nodes[fromId].name, into: store.nodes[intoId].name }, changes }
+  return next
+}
+
+export function undoMerge(store, undoId) {
+  const merge = store.lastMerge
+  if (!merge || merge.undo.id !== undoId) throw new Error('This merge is no longer available to undo')
+  const next = { ...store, nodes: { ...store.nodes }, goals: { ...store.goals }, mergedInto: { ...store.mergedInto } }
+  for (const { section, id, before, after } of merge.changes) {
+    const value = id === undefined ? store[section] : Object.hasOwn(store[section] ?? {}, id) ? store[section][id] : null
+    if (JSON.stringify(value) !== JSON.stringify(after)) throw new Error('A point affected by this merge has changed; undo would discard those changes')
+    if (id === undefined) next[section] = before
+    else if (before === null) delete next[section][id]
+    else next[section][id] = before
+  }
+  if (findCycle(next.nodes)) throw new Error('Undo would create a prerequisite cycle')
+  for (const point of Object.values(next.nodes)) {
+    if (point.prerequisites.some(p => !Object.hasOwn(next.nodes, p))) throw new Error('Undo would remove a prerequisite in use')
+  }
+  delete next.lastMerge
+  return next
 }

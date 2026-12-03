@@ -11,6 +11,7 @@ import vm from 'node:vm'
 const Fragment = Symbol('Fragment')
 const defaultState = init => [typeof init === 'function' ? init() : init, () => {}]
 let stateImpl = defaultState
+let effectImpl = () => {}
 const fakeReact = {
   Fragment,
   createElement: (type, props, ...children) => ({ type, props: props ?? {}, children: children.flat(Infinity) }),
@@ -18,7 +19,7 @@ const fakeReact = {
   useMemo: fn => fn(),
   useCallback: fn => fn,
   useRef: init => ({ current: init }),
-  useEffect: () => {},
+  useEffect: fn => effectImpl(fn),
 }
 
 /** Expand function components into host elements; returns a tree of {tag, props, children}. */
@@ -53,7 +54,7 @@ async function loadClient(globals = {}) {
     assert.equal(name, 'react')
     return fakeReact
   })
-  const registrations = { slots: [], tabs: [], dicts: {}, opened: [], started: [] }
+  const registrations = { slots: [], tabs: [], dicts: {}, opened: [], started: [], resumed: [] }
   const ctx = {
     effect: fn => fn(),
     locale: {
@@ -62,7 +63,10 @@ async function loadClient(globals = {}) {
     },
     sidebarRightTabs: { register: def => { registrations.tabs.push(def); return () => {} } },
     sidebarRight: { openTab: kind => registrations.opened.push(kind) },
-    get: name => (name === 'uiWorkspace' ? { startSession: (ws, options) => registrations.started.push(options) } : undefined),
+    get: name => (name === 'uiWorkspace' ? {
+      startSession: (ws, options) => registrations.started.push(options),
+      openSession: id => registrations.resumed.push(id),
+    } : undefined),
     slots: {
       inject: (_owner, cb) => cb(),
       register: (options, component) => { registrations.slots.push({ options, component }); return () => {} },
@@ -387,4 +391,40 @@ test('left panel: thumbnails, and a knowledge map with every goal and shared poi
   } finally {
     stateImpl = defaultState
   }
+})
+
+test('an old conversation does not replace the last backend sync in browser storage', async () => {
+  const goal = snapshot.goals[0]
+  const old = { ...snapshot, at: snapshot.at - 1000 }
+  const newer = { goal, at: snapshot.at, nodes: snapshot.nodes.map(n => n.id === 'continuity' ? { ...n, mastery: 2 } : n) }
+  const localStorage = storageWith({})
+  const key = 'dsh-talent-tree.library.v1'
+  localStorage.setItem(key, JSON.stringify({ source: 'host', goals: { [goal.id]: newer } }))
+  const { registrations } = await loadClient({ localStorage })
+  const chip = registrations.slots.find(s => s.options.name === 'conversation.composer.dock')
+  const t = translate(registrations.dicts.techtree)
+  effectImpl = fn => fn()
+  try {
+    render(fakeReact.createElement(chip.component, { t, useProjection: () => old, openTree() {} }))
+  } finally {
+    effectImpl = () => {}
+  }
+  assert.equal(JSON.parse(localStorage.getItem(key)).goals[goal.id].nodes.find(n => n.id === 'continuity').mastery, 2)
+})
+
+test('continue opens the saved conversation, and today starts a separate focused draft', async () => {
+  const goal = snapshot.goals[0]
+  const entry = { goal, nodes: snapshot.nodes, at: Date.now(), resume: { sessionId: 'saved-chat', nodeId: 'continuity', question: 'What is continuity?' } }
+  const { registrations } = await loadClient({ localStorage: storageWith({ [goal.id]: entry }) })
+  const main = registrations.slots.find(s => s.options.name === 'main')
+  const t = translate(registrations.dicts.techtree)
+  const page = render(fakeReact.createElement(main.component, { t, ...main.options.inject() }))
+  collect(page, el => el.tag === 'button' && text(el) === '继续学习')[0].props.onClick()
+  assert.deepEqual(registrations.resumed, ['saved-chat'])
+  assert.equal(registrations.started.length, 0)
+  const today = collect(page, el => el.props.className === 'tt-today')[0]
+  assert.match(text(today), /今日学习.*复习.*导数的定义.*连续性.*新学.*最值定理/)
+  collect(today, el => el.tag === 'button')[0].props.onClick()
+  assert.match(registrations.started[0].prompt, /goal_id: lagrange_mvt/)
+  assert.match(registrations.started[0].prompt, /derivative.*continuity.*extreme_value_theorem/)
 })

@@ -5,9 +5,11 @@
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { execFile } from 'node:child_process'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { promisify } from 'node:util'
 import { apply, inject } from '../index.js'
 
 function fakeHarness(dataFile) {
@@ -48,7 +50,12 @@ function fakeHarness(dataFile) {
     sessionState.set(session, next)
     return { value, content, state: next }
   }
-  return { tools, sections, call, projection: () => projectionDef, session, sessionState, routes }
+  const manage = body => routes[0].fetch(new Request('http://x/api/techtree/library', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-techtree-action': '1' },
+    body: JSON.stringify(body),
+  }))
+  return { tools, sections, call, manage, projection: () => projectionDef, session, sessionState, routes }
 }
 
 const plan = {
@@ -67,7 +74,7 @@ test('plugin declares the services it uses and registers tools + prompt', async 
     const h = fakeHarness(join(dir, 'k.json'))
     await new Promise(r => setImmediate(r))
     assert.deepEqual(inject, ['tools', 'systemPrompt', 'sessionProjections'])
-    assert.deepEqual([...h.tools.keys()].sort(), ['techtree_merge', 'techtree_plan', 'techtree_record', 'techtree_view'])
+    assert.deepEqual([...h.tools.keys()].sort(), ['techtree_checkpoint', 'techtree_merge', 'techtree_plan', 'techtree_record', 'techtree_view'])
     assert.equal(h.sections[0].name, 'plugin:techtree')
     assert.equal(h.projection().key, 'techtree')
     assert.equal(h.projection().wire.summary, false)
@@ -168,7 +175,7 @@ test('hooks persist, goals are remembered, and the library route serves every go
     // The authenticated GET route returns each goal with its tree.
     assert.equal(h.routes.length, 1)
     assert.equal(h.routes[0].path, '/api/techtree/library')
-    assert.deepEqual(h.routes[0].methods, ['GET'])
+    assert.deepEqual(h.routes[0].methods, ['GET', 'POST'])
     const response = await h.routes[0].fetch(new Request('http://x/api/techtree/library'))
     assert.equal(response.headers.get('content-type'), 'application/json; charset=utf-8')
     const body = await response.json()
@@ -205,12 +212,20 @@ test('a second goal sees the map, gets a duplicate hint, and merging lights the 
       ],
     })
     assert.match(planned.value.text, /derivative_definition "导数定义" -> derivative "导数的定义"/)
-    const merged = await h.call('techtree_merge', { from_id: 'derivative_definition', into_id: 'derivative', reason: 'same' })
-    assert.match(merged.value.text, /mastery is now 1/)
+    const proposed = await h.call('techtree_merge', { from_id: 'derivative_definition', into_id: 'derivative', reason: 'same' })
+    assert.match(proposed.value.text, /Suggested merging/)
+    assert.equal(proposed.state.nodes.find(n => n.id === 'derivative_definition').mastery, 0)
+    const confirmed = await h.manage({ type: 'merge', from: 'derivative_definition', into: 'derivative' })
+    assert.equal(confirmed.status, 200)
+    const { undo } = await confirmed.json()
+    const merged = await h.call('techtree_view', {})
     assert.deepEqual(merged.state.nodes.map(n => [n.id, n.mastery]), [['limit', 0], ['derivative', 1], ['taylor', 0]])
     // The left-Sidebar library shows the merged point lit in both goals.
     const lib = await (await h.routes[0].fetch(new Request('http://x/api/techtree/library'))).json()
     for (const goal of lib.goals) assert.equal(goal.nodes.find(n => n.id === 'derivative').mastery, 1)
+    await h.call('techtree_record', { node_id: 'taylor', level: 1, evidence: 'explained the expansion' })
+    // Changes to a directly affected node must be kept rather than overwritten by an undo.
+    assert.equal((await h.manage({ type: 'undoMerge', id: undo.id })).status, 400)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -223,9 +238,85 @@ test('goals saved in a conversation follow a merge of their goal point', async (
     await new Promise(r => setImmediate(r))
     await h.call('techtree_plan', { goal_id: 'a2', nodes: [{ id: 'a2', name: 'A two', type: 'concept', summary: 's', prerequisites: [] }] })
     await h.call('techtree_plan', { goal_id: 'b', nodes: [{ id: 'a', name: 'A', type: 'concept', summary: 's', prerequisites: [] }, { id: 'b', name: 'B', type: 'concept', summary: 's', prerequisites: ['a'] }] })
-    await h.call('techtree_merge', { from_id: 'a2', into_id: 'a', reason: 'same' })
+    const response = await h.manage({ type: 'merge', from: 'a2', into: 'a' })
+    assert.equal(response.status, 200)
+    const { undo } = await response.json()
     const view = await h.call('techtree_view', {})
     assert.deepEqual(view.state.goals.map(g => g.id).sort(), ['a', 'b'])
+    assert.equal((await h.manage({ type: 'undoMerge', id: undo.id })).status, 200)
+    const restored = await h.call('techtree_view', { goal_id: 'a2' })
+    assert.ok(restored.state.goals.some(goal => goal.id === 'a2'))
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('edits remove a prerequisite and reject stale, cyclic or cross-origin writes', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'tt-'))
+  try {
+    const h = fakeHarness(join(dir, 'k.json'))
+    await h.call('techtree_plan', plan)
+    const edit = { type: 'prerequisites', id: 'derivative', prerequisites: [], expected: ['limit'] }
+    assert.equal((await h.routes[0].fetch(new Request('http://x/api/techtree/library', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-techtree-action': '1', 'sec-fetch-site': 'cross-site' },
+      body: JSON.stringify(edit),
+    }))).status, 403)
+    assert.equal((await h.manage({ ...edit, prerequisites: ['lagrange_mvt'] })).status, 400)
+    assert.equal((await h.manage(edit)).status, 200)
+    assert.equal((await h.manage(edit)).status, 400)
+    const refreshed = await h.call('techtree_view', {})
+    assert.deepEqual(refreshed.state.nodes.find(n => n.id === 'derivative').prerequisites, [])
+    const replanned = await h.call('techtree_plan', plan)
+    assert.deepEqual(replanned.state.nodes.find(n => n.id === 'derivative').prerequisites, [])
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('checkpoints point to the original conversation and clear the question after grading', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'tt-'))
+  try {
+    const file = join(dir, 'k.json')
+    const h = fakeHarness(file)
+    await h.call('techtree_plan', plan)
+    await h.call('techtree_checkpoint', { node_id: 'limit', question: 'What is a limit?' })
+    const secondHost = fakeHarness(file)
+    const getResume = async () => (await (await secondHost.routes[0].fetch()).json()).goals[0].resume
+    const checkpoint = await getResume()
+    assert.equal(checkpoint.sessionId, h.session.id)
+    assert.equal(checkpoint.nodeId, 'limit')
+    assert.equal(checkpoint.question, 'What is a limit?')
+    await h.call('techtree_record', { node_id: 'limit', level: 1, evidence: 'explained it' })
+    assert.equal((await getResume()).question, undefined)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('independent processes keep both writes, and a damaged primary falls back to the previous valid map', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'tt-'))
+  try {
+    const path = join(dir, 'k.json')
+    const h = fakeHarness(path)
+    await h.call('techtree_plan', plan)
+    const child = `
+      import { createStore } from ${JSON.stringify(new URL('../store.js', import.meta.url).href)};
+      const [path, id] = process.argv.slice(1);
+      await createStore(path).update(current => ({
+        ...current, nodes: { ...current.nodes, [id]: { id, name: id, prerequisites: [] } }
+      }));
+    `
+    const runChild = promisify(execFile)
+    await Promise.all(['first', 'second'].map(id => runChild(process.execPath, ['--input-type=module', '-e', child, path, id])))
+    const saved = JSON.parse(await readFile(path, 'utf8'))
+    const backup = JSON.parse(await readFile(path + '.bak', 'utf8'))
+    assert.ok(saved.nodes.first && saved.nodes.second)
+    assert.equal(Number(Boolean(backup.nodes.first)) + Number(Boolean(backup.nodes.second)), 1)
+    await writeFile(path, '{broken', 'utf8')
+    const view = await h.call('techtree_view', { map: true })
+    assert.match(view.value.text, /limit/)
+    assert.equal(/first/.test(view.value.text), Boolean(backup.nodes.first))
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
