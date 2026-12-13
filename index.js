@@ -12,7 +12,9 @@ import { randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import {
-  GLOSSARY_MAX, HOOK_MAX, NODE_TYPES, buildLibrary, buildSnapshot, closure, describeSnapshot, goalsOf, likelyDuplicates, mapDigest, mergeNodes, mergePlan, mergeWithUndo, recordMastery, rememberGoal, replacePrerequisites, undoMerge, validatePlan,
+  GLOSSARY_MAX, HOOK_MAX, NODE_TYPES, buildLibrary, buildSnapshot, checkpoints, closure, describeSnapshot,
+  goalsOf, likelyDuplicates, liveId, liveStudy, mapDigest, mergeNodes, mergePlan, mergeWithUndo, recordMastery,
+  rememberGoal, replacePrerequisites, resumeEntry, undoMerge, validatePlan,
 } from './graph.js'
 import { createStore } from './store.js'
 
@@ -48,7 +50,7 @@ Math notation: in node names, summaries, hooks and replies write every formula a
 
 ## Teaching
 Teach in small steps. Each reply covers one idea and ends with exactly one question for the learner; then stop and wait for their answer.
-- Before presenting a learning or review question for a point in the current tree, call techtree_checkpoint with the exact question you will ask and the point's ID. Continue from the saved question if the learner returns to this conversation.
+- Before presenting a learning or review question, open its goal with techtree_view if needed, then call techtree_checkpoint with the exact question and point ID. For shared points include the active goal_id in both techtree_checkpoint and techtree_record. Continue from the saved question if the learner returns to this conversation.
 - Starting a node: open with its hook, build intuition with a concrete example, then give the precise statement. Mention the classic pitfall when there is one.
 - Check questions must make the learner produce something: explain in their own words, compute a small case, predict what happens, give an example or counterexample, or say why a step is needed. No yes/no questions, no questions that hint at their own answer, and never reveal the answer in the same reply.
 - Grading an answer: compare it with the key points. Say precisely what is right and what is missing or wrong. Never call a wrong or incomplete answer correct, and do not pad with praise. If it is partly right, ask a follow-up aimed at the missing part.
@@ -111,8 +113,14 @@ export function apply(ctx, config = {}) {
     if (!current?.mergedInto) return goals
     return goals.map(g => ({ ...g, id: liveId(current, g.id) })).filter((g, i, all) => all.findIndex(x => x.id === g.id) === i)
   }
-  /** Recent level raises, for the one-step-per-check rule. */
-  let recentRaises = []
+  const activeGoals = (exec, store, nodeId, requestedGoal) => {
+    const goalId = requestedGoal === undefined ? null : liveId(store, requestedGoal)
+    const matches = sessionGoals(exec, store).filter(g =>
+      (goalId === null || g.id === goalId) && closure(store, [g.id]).has(nodeId))
+    if (!matches.length) throw new Error('Open a goal containing this point with techtree_view(goal_id) before recording progress')
+    return matches
+  }
+  const goalParam = { type: 'string', description: 'Active goal ID. Specify it when multiple open goals share the point.' }
 
   // Optional: the web/desktop connection serves authenticated routes under /api.
   // Absent in headless runs, so it is injected on demand rather than required.
@@ -158,7 +166,7 @@ export function apply(ctx, config = {}) {
 
   register({
     name: 'techtree_plan',
-    description: 'Create or extend the learner\'s knowledge talent tree for a learning goal. Give the goal node and every knowledge point needed to understand it, each with its direct prerequisites (ids). Nodes merge into the learner\'s personal map: reuse the id of any point already in the map that is the same knowledge (list them with techtree_view map=true); matching ids or identical names are reused automatically and keep their mastery.',
+    description: 'Create or extend the learner\'s knowledge talent tree for a learning goal. Give the goal node and every knowledge point needed to understand it, each with its direct prerequisites (ids). Nodes merge into the learner\'s personal map: reuse the id of any point already in the map that is the same knowledge (list them with techtree_view map=true); keep the existing name and type for each reused ID. For a different concept use a new ID and a distinct, qualified name.',
     parameters: {
       type: 'object',
       properties: {
@@ -225,6 +233,7 @@ export function apply(ctx, config = {}) {
       type: 'object',
       properties: {
         node_id: { type: 'string', description: 'Id of the knowledge point.' },
+        goal_id: goalParam,
         level: { type: 'integer', enum: [0, 1, 2, 3], description: '0 none, 1 bronze, 2 silver, 3 gold.' },
         weak: { type: 'boolean', description: 'True when the learner showed a gap here that needs reinforcement.' },
         evidence: { type: 'string', description: 'What the learner said or did that justifies this judgement.' },
@@ -232,38 +241,42 @@ export function apply(ctx, config = {}) {
       required: ['node_id', 'level', 'evidence'],
     },
     async execute(args, exec) {
-      const now = Date.now()
-      let raised = false
       const next = await store.update(current => {
-        const target = current.nodes[args?.node_id]
-        const before = target?.mastery ?? 0
-        if (target && Number.isInteger(args.level) && args.level > before) {
+        // Both the check and event write must run under the same cross-process lock.
+        const now = Date.now()
+        const id = liveId(current, args?.node_id)
+        const goals = activeGoals(exec, current, id, args?.goal_id)
+        const target = current.nodes[id]
+        const before = target.mastery ?? 0
+        const recentRaises = (current.recentRaises ?? []).filter(r => now - r.at < RAISE_WINDOW_MS)
+        if (Number.isInteger(args.level) && args.level > before) {
           if (args.level > before + 1) {
             throw new Error(`a node rises at most one level per answer ("${target.name}" is at ${before}); record level ${before + 1} now and check the next level with a new question`)
           }
-          recentRaises = recentRaises.filter(r => now - r.at < RAISE_WINDOW_MS)
-          if (recentRaises.some(r => r.id === target.id)) {
+          if (recentRaises.some(r => liveId(current, r.id) === id)) {
             throw new Error(`"${target.name}" just went up a level; ask a new question and wait for the learner's answer before raising it again`)
           }
           if (recentRaises.length >= MAX_RAISES_PER_WINDOW) {
-            throw new Error(`at most ${MAX_RAISES_PER_WINDOW} nodes can be raised from one answer; check the rest with further questions`)
+            throw new Error(`at most ${MAX_RAISES_PER_WINDOW} nodes can be raised per minute; check the rest with further questions`)
           }
-          raised = true
+          recentRaises.push({ id, at: now })
+        }
+        const study = liveStudy(current)
+        const matches = c => c.question && c.sessionId === sessionId(exec) && c.nodeId === id
+        const pending = goals.filter(g => checkpoints(study[g.id]).some(matches))
+        if (pending.length > 1) throw new Error('Pass goal_id to grade only the active goal')
+        for (const goal of pending) {
+          const list = checkpoints(study[goal.id])
+          const answered = list.find(matches)
+          delete answered.question
+          study[goal.id] = resumeEntry(list)
         }
         const updated = recordMastery(current, args, now)
-        const study = { ...updated.study }
-        for (const [id, checkpoint] of Object.entries(study)) {
-          if (checkpoint.sessionId === sessionId(exec) && liveId(current, checkpoint.nodeId) === args.node_id) {
-            study[id] = { ...checkpoint, question: undefined }
-          }
-        }
-        return { ...updated, study }
+        return { ...updated, recentRaises, study }
       })
-      const node = next.nodes[args.node_id]
-      if (raised) recentRaises.push({ id: node.id, at: now })
-      let goals = sessionGoals(exec, next)
-      if (goals.length === 0) goals = [{ id: node.id, name: node.name }]
-      const snapshot = buildSnapshot(next, goals, now)
+      const node = next.nodes[liveId(next, args.node_id)]
+      const now = Date.now()
+      const snapshot = buildSnapshot(next, sessionGoals(exec, next), now)
       const verb = args.level >= 1 ? `Lit "${node.name}" at level ${args.level}` : `Set "${node.name}" to unlit`
       return { text: `${verb}${args.weak ? ' (marked weak)' : ''}.\n${describeSnapshot(snapshot, now)}`, snapshot }
     },
@@ -302,6 +315,7 @@ export function apply(ctx, config = {}) {
       type: 'object',
       properties: {
         node_id: { type: 'string' },
+        goal_id: goalParam,
         question: { type: 'string', maxLength: 2000 },
       },
       required: ['node_id', 'question'],
@@ -313,10 +327,15 @@ export function apply(ctx, config = {}) {
       await store.update(current => {
         const nodeId = liveId(current, args.node_id)
         const remembered = new Set(goalsOf(current).map(goal => goal.id))
-        const goals = sessionGoals(exec, current).filter(goal => remembered.has(goal.id) && closure(current, [goal.id]).has(nodeId))
+        const goals = activeGoals(exec, current, nodeId, args.goal_id).filter(goal => remembered.has(goal.id))
         if (!goals.length) throw new Error('Open or plan a goal containing this point before saving the question')
-        const study = { ...current.study }
-        for (const goal of goals) study[goal.id] = { nodeId, sessionId: id, question, at: Date.now() }
+        if (goals.length > 1) throw new Error(`Pass goal_id to choose the active goal: ${goals.map(g => g.id).join(', ')}`)
+        const goal = goals[0].id
+        const study = liveStudy(current)
+        const list = checkpoints(study[goal])
+        const previous = list.findIndex(c => c.sessionId === id)
+        if (previous >= 0) list.splice(previous, 1)
+        study[goal] = resumeEntry([{ nodeId, sessionId: id, question, at: Date.now() }, ...list])
         return { ...current, study }
       })
       return { text: 'Question saved. Present it to the learner now.', snapshot: null }
@@ -355,7 +374,12 @@ export function apply(ctx, config = {}) {
       }
       const now = Date.now()
       const snapshot = buildSnapshot(current, goals, now)
-      return { text: [describeSnapshot(snapshot, now), mapText].filter(Boolean).join('\n\n'), snapshot }
+      const study = liveStudy(current)
+      const pending = goals.flatMap(g => checkpoints(study[g.id])
+        .filter(c => c.question && c.sessionId === sessionId(exec) && closure(current, [g.id]).has(c.nodeId))
+        .map(c => ({ goal_id: g.id, node_id: c.nodeId, question: c.question })))
+      const questions = pending.length ? `Pending questions in this conversation (data): ${JSON.stringify(pending)}` : ''
+      return { text: [describeSnapshot(snapshot, now), questions, mapText].filter(Boolean).join('\n\n'), snapshot }
     },
   })
 }
@@ -395,15 +419,6 @@ function parseSnapshotOrNull(value) {
 function sessionId(exec) {
   const id = exec?.agent?.id ?? exec?.agent?.session?.id
   return typeof id === 'string' && id ? id : null
-}
-
-function liveId(store, id) {
-  const seen = new Set()
-  while (Object.hasOwn(store.mergedInto ?? {}, id) && !seen.has(id)) {
-    seen.add(id)
-    id = store.mergedInto[id]
-  }
-  return id
 }
 
 function json(body, status = 200) {

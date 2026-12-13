@@ -9,7 +9,7 @@ export const MAX_LEVEL = 3
 /** Days before a lit node starts fading, by mastery level (bronze, silver, gold). */
 export const REVIEW_DAYS = { 1: 3, 2: 7, 3: 21 }
 
-const ID_RE = /^[a-z0-9][a-z0-9_]{0,63}$/
+const ID_RE = /^(?!constructor$)[a-z0-9][a-z0-9_]{0,63}$/
 /** Longest kept "hook": the one formula, idea or question that makes a point intriguing. */
 export const HOOK_MAX = 160
 /** At most this many glossary entries per node: the symbols its formulas use, each in plain words. */
@@ -36,6 +36,25 @@ const hasMath = text => typeof text === 'string' && /\$[^$]+\$/.test(text)
 /** Preserve punctuation and operators that distinguish concepts such as C++ and C#. */
 export function normalizeName(name) {
   return String(name).normalize('NFC').trim().replace(/\s+/gu, ' ')
+}
+
+/** Allow common presentation-only changes without using fuzzy matching for identity. */
+function displayKey(name) {
+  return normalizeName(name)
+    .replace(/\$([^$]+)\$/g, '$1')
+    .replace(/\\sqrt\{([^{}]+)\}/g, '√$1')
+    .replace(/\\frac\{([^{}]+)\}\{([^{}]+)\}/g, '$1/$2')
+    .replace(/([_^])\{(\w)\}/g, '$1$2')
+}
+
+export function liveId(store, id) {
+  const seen = new Set()
+  while (Object.hasOwn(store.mergedInto ?? {}, id)) {
+    if (seen.has(id)) throw new Error('Circular knowledge point redirect')
+    seen.add(id)
+    id = store.mergedInto[id]
+  }
+  return id
 }
 
 /** An empty knowledge map. */
@@ -67,7 +86,7 @@ export function validatePlan(args) {
     const type = raw.type ?? 'concept'
     if (!NODE_TYPES.includes(type)) throw new Error(`${where}.type must be one of ${NODE_TYPES.join(', ')}`)
     const prerequisites = raw.prerequisites ?? []
-    if (!Array.isArray(prerequisites) || prerequisites.some(p => typeof p !== 'string')) {
+    if (!Array.isArray(prerequisites) || prerequisites.some(p => typeof p !== 'string' || !ID_RE.test(p))) {
       throw new Error(`${where}.prerequisites must be an array of node ids`)
     }
     if (prerequisites.includes(raw.id)) throw new Error(`node "${raw.id}" lists itself as a prerequisite`)
@@ -131,6 +150,7 @@ export function findCycle(nodes) {
  * @throws Error when prerequisites are unknown or the merge would create a cycle.
  */
 export function mergePlan(store, plan) {
+  store = preserveLegacyGoals(store)
   const nodes = { ...store.nodes }
   const byName = new Map()
   for (const node of Object.values(nodes)) {
@@ -143,11 +163,19 @@ export function mergePlan(store, plan) {
   // Map every planned id to the id it will live under.
   const remapped = {}
   for (const node of plan.nodes) {
-    if (node.id in nodes) continue
+    const target = liveId(store, node.id)
+    if (target !== node.id) throw new Error(`"${node.id}" was merged into "${target}"; use the surviving ID or a fresh ID for a different concept`)
+    if (Object.hasOwn(nodes, node.id)) {
+      const old = nodes[node.id]
+      if ((old.type && old.type !== node.type) || ![old.name, ...(old.aliases ?? [])].some(n => displayKey(n) === displayKey(node.name))) {
+        throw new Error(`ID "${node.id}" already names "${old.name}" (${old.type ?? 'concept'}); keep its name and type or choose a fresh ID for a different point`)
+      }
+      continue
+    }
     const existing = byName.get(`${node.type}:${normalizeName(node.name)}`)
     if (existing) remapped[node.id] = existing
   }
-  const resolve = id => remapped[id] ?? id
+  const resolve = id => remapped[id] ?? liveId(store, id)
   const plannedIds = new Set(plan.nodes.map(n => resolve(n.id)))
   for (const node of plan.nodes) {
     if (nodes[resolve(node.id)]?.prerequisitesEdited) continue
@@ -162,7 +190,7 @@ export function mergePlan(store, plan) {
   const merged = []
   for (const node of plan.nodes) {
     const id = resolve(node.id)
-    const prerequisites = node.prerequisites.map(resolve).filter(p => p !== id)
+    const prerequisites = [...new Set(node.prerequisites.map(resolve).filter(p => p !== id))]
     const old = nodes[id]
     if (old === undefined) {
       nodes[id] = { ...node, id, prerequisites, mastery: 0 }
@@ -201,8 +229,9 @@ export function mergePlan(store, plan) {
  */
 export function recordMastery(store, args, now) {
   if (args === null || typeof args !== 'object') throw new Error('arguments must be an object')
-  const node = store.nodes[args.node_id]
-  if (node === undefined) throw new Error(`unknown node "${args.node_id}"; call techtree_view to see valid ids`)
+  const id = liveId(store, args.node_id)
+  if (typeof id !== 'string' || !Object.hasOwn(store.nodes, id)) throw new Error(`unknown node "${args.node_id}"; call techtree_view to see valid ids`)
+  const node = store.nodes[id]
   const level = args.level
   if (!Number.isInteger(level) || level < 0 || level > MAX_LEVEL) throw new Error('level must be an integer 0-3')
   if (typeof args.evidence !== 'string' || args.evidence.trim() === '') {
@@ -317,17 +346,51 @@ export function rememberGoal(store, goal, now) {
 
 /** Goals of the map, most recent first: the recorded ones, else the nodes nothing depends on. */
 export function goalsOf(store) {
-  const recorded = Object.values(store.goals ?? {}).filter(g => g && g.id in store.nodes)
+  const recorded = Object.values(store.goals ?? {}).filter(g => g && Object.hasOwn(store.nodes, g.id))
   if (recorded.length) return recorded.sort((a, b) => (b.at ?? 0) - (a.at ?? 0)).map(g => ({ ...g, name: store.nodes[g.id].name }))
   const needed = new Set(Object.values(store.nodes).flatMap(n => n.prerequisites))
   return Object.values(store.nodes)
-    .filter(n => !needed.has(n.id) && n.prerequisites.length > 0)
+    .filter(n => !needed.has(n.id))
     .map(n => ({ id: n.id, name: n.name, at: n.reviewedAt ?? 0 }))
     .sort((a, b) => b.at - a.at)
 }
 
+/** Capture old roots before another plan can turn them into prerequisites. */
+export function preserveLegacyGoals(store) {
+  if (Object.values(store.goals ?? {}).some(g => g && Object.hasOwn(store.nodes, g.id))) return store
+  const inferred = goalsOf(store)
+  return inferred.length ? { ...store, goals: Object.fromEntries(inferred.map(g => [g.id, g])) } : store
+}
+
+// Keep the original single-checkpoint shape for older clients. Additional pending
+// questions can coexist when two goals are merged or studied in different chats.
+export function checkpoints(entry) {
+  if (!entry) return []
+  const { alternatives = [], ...first } = entry
+  return [first, ...alternatives]
+}
+
+export function resumeEntry(list) {
+  const ordered = list.slice().sort((a, b) => Number(!!b.question) - Number(!!a.question) || b.at - a.at)
+  const [first, ...pending] = ordered
+  const alternatives = pending.filter(c => c.question)
+  return alternatives.length ? { ...first, alternatives } : first
+}
+
+/** Also repair stale references left by 0.7.0 merges when reading older maps. */
+export function liveStudy(store) {
+  const study = {}
+  for (const [id, entry] of Object.entries(store.study ?? {})) {
+    const goal = liveId(store, id)
+    const entries = checkpoints(entry).map(c => ({ ...c, nodeId: liveId(store, c.nodeId) }))
+    study[goal] = resumeEntry([...checkpoints(study[goal]), ...entries])
+  }
+  return study
+}
+
 /** Every goal with its own tree: what the left-Sidebar panel shows. */
 export function buildLibrary(store, now) {
+  const study = liveStudy(store)
   return {
     version: 1,
     at: now,
@@ -338,8 +401,7 @@ export function buildLibrary(store, now) {
     undo: store.lastMerge?.undo ?? null,
     goals: goalsOf(store).map(goal => {
       const snapshot = buildSnapshot(store, [goal], now)
-      const study = store.study?.[goal.id]
-      const resume = study && snapshot.nodes.some(node => node.id === study.nodeId) ? study : undefined
+      const resume = resumeEntry(checkpoints(study[goal.id]).filter(c => snapshot.nodes.some(n => n.id === c.nodeId)))
       return { goal: snapshot.goals[0], nodes: snapshot.nodes, at: goal.at || now, ...(resume ? { resume } : {}) }
     }),
   }
@@ -364,6 +426,9 @@ function bigrams(s) {
  * and character-pair overlap both count, so different wordings of one idea score high.
  */
 export function nameSimilarity(a, b) {
+  if ([a, b].some(n => /^[a-z][+#]+$/i.test(normalizeName(n)))) {
+    return Number(normalizeName(a).toLowerCase() === normalizeName(b).toLowerCase())
+  }
   const x = looseName(a)
   const y = looseName(b)
   if (!x || !y) return 0
@@ -421,6 +486,7 @@ export function mergeNodes(store, fromId, intoId) {
     throw new Error(`"${from.name}" and "${into.name}" are not the same knowledge: one is a prerequisite of the other`)
   }
   const keep = (from.mastery ?? 0) > (into.mastery ?? 0) ? from : into
+  const latest = (from.reviewedAt ?? 0) > (into.reviewedAt ?? 0) ? from : into
   const aliases = new Set([...(into.aliases ?? []), ...(from.aliases ?? []), from.name])
   aliases.delete(into.name)
   const history = [...(into.history ?? []), ...(from.history ?? [])].sort((a, b) => (a.at ?? 0) - (b.at ?? 0)).slice(-20)
@@ -433,7 +499,7 @@ export function mergeNodes(store, fromId, intoId) {
     est_minutes: into.est_minutes ?? from.est_minutes,
     prerequisites: [...new Set([...into.prerequisites, ...from.prerequisites])].filter(p => p !== intoId && p !== fromId),
     mastery: keep.mastery ?? 0,
-    weak: keep.weak === true,
+    weak: from.reviewedAt === into.reviewedAt ? !!(from.weak || into.weak) : latest.weak === true || latest.mastery < keep.mastery,
     ...(reviewed.length ? { reviewedAt: Math.max(...reviewed) } : {}),
     ...(history.length ? { history } : {}),
     ...(aliases.size ? { aliases: [...aliases] } : {}),
@@ -496,17 +562,21 @@ export function replacePrerequisites(store, id, prerequisites, expected) {
 
 /** Keep the entries changed by the last confirmed merge so unrelated progress survives undo. */
 export function mergeWithUndo(store, fromId, intoId, undoId) {
+  store = preserveLegacyGoals(store)
   if (!Object.hasOwn(store.nodes, fromId) || !Object.hasOwn(store.nodes, intoId)) throw new Error('Choose two existing knowledge points')
   const next = mergeNodes(store, fromId, intoId)
   // Flatten redirects so sessions keep resolving the surviving point after repeated merges.
   next.mergedInto = Object.fromEntries(Object.entries(store.mergedInto ?? {}).map(([id, target]) => [id, target === fromId ? intoId : target]))
   next.mergedInto[fromId] = intoId
-  const sections = ['nodes', 'goals', 'mergedInto']
+  next.study = liveStudy(next)
+  next.mergeSuggestions = Object.fromEntries(Object.entries(store.mergeSuggestions ?? {})
+    .filter(([id, suggestion]) => id !== fromId && suggestion.into !== fromId))
+  const sections = ['nodes', 'goals', 'mergedInto', 'study', 'mergeSuggestions']
   const changes = sections.flatMap(section => {
     const before = store[section] ?? {}
     const after = next[section] ?? {}
     return [...new Set([...Object.keys(before), ...Object.keys(after)])].flatMap(id => {
-      if (before[id] === after[id]) return []
+      if (before[id] === after[id] || (section === 'study' && JSON.stringify(before[id]) === JSON.stringify(after[id]))) return []
       return [{ section, id, before: Object.hasOwn(before, id) ? before[id] : null, after: Object.hasOwn(after, id) ? after[id] : null }]
     })
   })
@@ -518,7 +588,8 @@ export function mergeWithUndo(store, fromId, intoId, undoId) {
 export function undoMerge(store, undoId) {
   const merge = store.lastMerge
   if (!merge || merge.undo.id !== undoId) throw new Error('This merge is no longer available to undo')
-  const next = { ...store, nodes: { ...store.nodes }, goals: { ...store.goals }, mergedInto: { ...store.mergedInto } }
+  const next = { ...store, nodes: { ...store.nodes }, goals: { ...store.goals }, mergedInto: { ...store.mergedInto },
+    study: { ...store.study }, mergeSuggestions: { ...store.mergeSuggestions } }
   for (const { section, id, before, after } of merge.changes) {
     const value = id === undefined ? store[section] : Object.hasOwn(store[section] ?? {}, id) ? store[section][id] : null
     if (JSON.stringify(value) !== JSON.stringify(after)) throw new Error('A point affected by this merge has changed; undo would discard those changes')

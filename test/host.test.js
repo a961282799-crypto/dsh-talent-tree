@@ -12,7 +12,7 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { apply, inject } from '../index.js'
 
-function fakeHarness(dataFile) {
+function fakeHarness(dataFile, sessionId = 's1') {
   const tools = new Map()
   const routes = []
   const sections = []
@@ -35,7 +35,7 @@ function fakeHarness(dataFile) {
     },
   }
   apply(ctx, { dataFile })
-  const session = { id: 's1' }
+  const session = { id: sessionId }
   /** Run one tool call and append its result event to the fake session log. */
   async function call(name, args) {
     const tool = tools.get(name)
@@ -57,6 +57,110 @@ function fakeHarness(dataFile) {
   }))
   return { tools, sections, call, manage, projection: () => projectionDef, session, sessionState, routes }
 }
+
+async function fixture(t) {
+  const dir = await mkdtemp(join(tmpdir(), 'tt-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const file = join(dir, 'k.json')
+  const h = fakeHarness(file)
+  const library = async () => (await h.routes[0].fetch()).json()
+  return { file, h, library }
+}
+
+const point = (id, prerequisites = []) => ({ id, name: id, type: 'concept', summary: 's', hook: 'h', prerequisites })
+const learn = (h, goal_id, ...nodes) => h.call('techtree_plan', { goal_id, nodes })
+const saveQuestion = (h, node_id, question, goal_id) => h.call('techtree_checkpoint', { node_id, question, goal_id })
+const grade = (h, node_id, level) => h.call('techtree_record', { node_id, level, evidence: 'worked example' })
+
+test('a merged prerequisite keeps its question, supports undo, and follows redirects on grading', async t => {
+  const { file, h, library } = await fixture(t)
+  await learn(h, 'g', point('a'), point('b'), point('g', ['a']))
+  await saveQuestion(h, 'a', 'Why A?')
+  const merge = async () => (await h.manage({ type: 'merge', from: 'a', into: 'b' })).json()
+  const { goals, undo } = await merge()
+  assert.equal(goals[0].resume.nodeId, 'b')
+  assert.equal(goals[0].resume.question, 'Why A?')
+  assert.equal((await h.manage({ type: 'undoMerge', id: undo.id })).status, 200)
+  assert.equal((await library()).goals[0].resume.nodeId, 'a')
+  await merge()
+  await grade(h, 'a', 1)
+  assert.equal((await library()).goals[0].resume.question, undefined)
+  const saved = JSON.parse(await readFile(file, 'utf8'))
+  assert.equal(saved.nodes.b.mastery, 1)
+  assert.equal(saved.nodes.a, undefined)
+})
+
+test('merging goals keeps both conversations, and later checkpoint changes block unsafe undo', async t => {
+  const { file, h, library } = await fixture(t)
+  const other = fakeHarness(file, 's2')
+  await learn(h, 'a', point('a'))
+  await learn(other, 'b', point('b'))
+  await saveQuestion(h, 'a', 'Question A')
+  await saveQuestion(other, 'b', 'Question B')
+  const merge = async () => (await h.manage({ type: 'merge', from: 'a', into: 'b' })).json()
+  const { goals, undo } = await merge()
+  const first = goals[0].resume
+  assert.deepEqual([first, ...first.alternatives].map(c => c.question).sort(), ['Question A', 'Question B'])
+  assert.equal((await h.manage({ type: 'undoMerge', id: undo.id })).status, 200)
+  assert.deepEqual((await library()).goals.map(g => g.resume.question).sort(), ['Question A', 'Question B'])
+  const again = await merge()
+  await saveQuestion(other, 'b', 'Question B2')
+  assert.equal((await h.manage({ type: 'undoMerge', id: again.undo.id })).status, 400)
+  await grade(other, 'b', 1)
+  assert.equal((await library()).goals[0].resume.question, 'Question A')
+})
+
+test('shared questions are scoped to one goal in a multi-goal conversation', async t => {
+  const { h, library } = await fixture(t)
+  await learn(h, 'g', point('x'), point('g', ['x']))
+  await saveQuestion(h, 'x', 'First?')
+  await learn(h, 'j', point('j', ['x']))
+  await assert.rejects(saveQuestion(h, 'x', 'Ambiguous?'), /goal_id/)
+  await saveQuestion(h, 'x', 'Second?', 'j')
+  await h.call('techtree_record', { node_id: 'x', level: 1, evidence: 'answered', goal_id: 'j' })
+  const entries = (await library()).goals
+  assert.equal(entries.find(e => e.goal.id === 'g').resume.question, 'First?')
+  assert.equal(entries.find(e => e.goal.id === 'j').resume.question, undefined)
+})
+
+test('raise windows span hosts, restarts, merged IDs and six different points', async t => {
+  const { file, h } = await fixture(t)
+  const ids = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h']
+  await learn(h, 'root', ...ids.map(id => point(id)), point('root', ids))
+  await grade(h, 'a', 1)
+  const other = fakeHarness(file, 's2')
+  await other.call('techtree_view', { goal_id: 'root' })
+  await assert.rejects(grade(other, 'a', 2), /just went up/)
+  assert.equal((await h.manage({ type: 'merge', from: 'a', into: 'b' })).status, 200)
+  await assert.rejects(grade(other, 'b', 2), /just went up/)
+  for (const id of ['c', 'd', 'e', 'f']) await grade(h, id, 1)
+  const results = await Promise.allSettled([grade(h, 'g', 1), grade(other, 'h', 1)])
+  assert.equal(results.filter(r => r.status === 'fulfilled').length, 1)
+  assert.match(results.find(r => r.status === 'rejected').reason.message, /at most 6/)
+  const stored = JSON.parse(await readFile(file, 'utf8'))
+  for (const event of stored.recentRaises) event.at -= 60001
+  await writeFile(file, JSON.stringify(stored))
+  await grade(other, 'b', 2)
+})
+
+test('an unrelated conversation cannot change mastery by guessing a node ID', async t => {
+  const { h, file } = await fixture(t)
+  await learn(h, 'a', point('a'))
+  const second = fakeHarness(file, 's2')
+  await assert.rejects(grade(second, 'a', 1), /techtree_view/)
+  await learn(second, 'b', point('b'))
+  await assert.rejects(grade(second, 'a', 1), /techtree_view/)
+  await second.call('techtree_view', { goal_id: 'a' })
+  await grade(second, 'a', 1)
+})
+
+test('legacy roots including singletons survive adoption as prerequisites, then restart', async t => {
+  const { h, file, library } = await fixture(t)
+  await writeFile(file, JSON.stringify({ version: 1, nodes: { a: point('a'), b: point('b', ['a']), x: point('x') } }))
+  await learn(h, 'c', point('c', ['b', 'x']))
+  await learn(fakeHarness(file), 'd', point('d', ['c']))
+  assert.deepEqual((await library()).goals.map(g => g.goal.id).sort(), ['b', 'c', 'd', 'x'])
+})
 
 const plan = {
   goal_id: 'lagrange_mvt',
@@ -339,4 +443,63 @@ test('lighting rules: one level per check, no second raise of the same point rig
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+test('reopening a goal only reveals pending questions belonging to this session', async t => {
+  const { h, file } = await fixture(t)
+  await learn(h, 'g', point('g'))
+  await saveQuestion(h, 'g', 'Original question?')
+  const second = fakeHarness(file, 's2')
+  assert.doesNotMatch((await second.call('techtree_view', { goal_id: 'g' })).value.text, /Original question/)
+  await saveQuestion(second, 'g', 'Different question?')
+  const text = (await h.call('techtree_view', {})).value.text
+  assert.match(text, /Original question/)
+  assert.doesNotMatch(text, /Different question/)
+  await grade(h, 'g', 1)
+  assert.doesNotMatch((await h.call('techtree_view', {})).value.text, /Original question/)
+  assert.match((await second.call('techtree_view', {})).value.text, /Different question/)
+})
+
+test('invalid references, cycles and invalid mastery use the last valid backup without overwriting it', async t => {
+  const { h, file, library } = await fixture(t)
+  await learn(h, 'goal', point('a'), point('goal', ['a']))
+  const valid = await readFile(file, 'utf8')
+  await writeFile(file + '.bak', valid)
+  for (const patch of [{ prerequisites: ['lost'] }, { prerequisites: ['goal'] }, { mastery: 10 }]) {
+    const broken = JSON.parse(valid)
+    Object.assign(broken.nodes.a, patch)
+    await writeFile(file, JSON.stringify(broken))
+    assert.deepEqual((await library()).goals[0].nodes.map(n => n.id), ['a', 'goal'])
+  }
+  await grade(h, 'a', 1)
+  assert.equal(await readFile(file + '.bak', 'utf8'), valid)
+  assert.equal((await library()).goals[0].nodes[0].mastery, 1)
+})
+
+test('two Node processes cannot both consume the last raise in the shared window', async t => {
+  const { h, file } = await fixture(t)
+  const ids = ['a', 'b', 'c', 'd', 'e', 'f', 'g']
+  await learn(h, 'root', ...ids.map(id => point(id)), point('root', ids))
+  for (const id of ids.slice(0, 5)) await grade(h, id, 1)
+  const child = `
+    import { apply } from ${JSON.stringify(new URL('../index.js', import.meta.url).href)}
+    import assert from 'node:assert/strict'
+    ${fakeHarness.toString()}
+    const [path, id] = process.argv.slice(1)
+    const host = fakeHarness(path, id)
+    await host.call('techtree_view', { goal_id: 'root' })
+    try {
+      await host.call('techtree_record', { node_id: id, level: 1, evidence: 'verified' })
+      console.log('raised')
+    } catch (err) {
+      assert.match(err.message, /at most 6/)
+      console.log('limited')
+    }
+  `
+  const run = promisify(execFile)
+  const results = await Promise.all(ids.slice(5).map(id => run(process.execPath, ['--input-type=module', '-e', child, file, id])))
+  assert.deepEqual(results.map(r => r.stdout.trim()).sort(), ['limited', 'raised'])
+  const saved = JSON.parse(await readFile(file, 'utf8'))
+  assert.equal(saved.recentRaises.length, 6)
+  assert.equal(saved.nodes.f.mastery + saved.nodes.g.mastery, 1)
 })

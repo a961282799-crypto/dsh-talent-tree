@@ -1,6 +1,6 @@
 {
   "name": "dsh-talent-tree",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "Learning talent tree for DeepSeek Harness: break a topic into prerequisite knowledge points and light them up as you master them.",
   "keywords": [
     "dsh",

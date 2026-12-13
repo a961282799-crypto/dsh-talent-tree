@@ -12,6 +12,14 @@ DeepSeek Harness 插件：说一句"我想学会拉格朗日中值定理"，AI �
 |---|---|---|
 | ![](docs/route.png) | ![](docs/light-up.png) | ![](docs/detail-card.png) |
 
+## 0.7.1 更新
+
+- 合并知识点后，原对话和待答题跟随保留的节点。若有多道未答题，可在「继续学习」旁选择。原对话打开失败时，插件会尝试把题目带到新草稿。
+- 不同学习目标共用知识点时，分别保存问题。知识地图的「今日学习」和批量复习会带上对应目标。推荐顺序为需加固、已到复习时间、可学的新知识点。
+- 已合并的 ID 保留给旧对话跳转。重新规划时，已有 ID 需保持原名称与类型，允许使用已有别名或常见公式排版调整。不同领域的同名概念请使用带领域的名称和新 ID。
+- 同一份地图的升级次数在多个实例和重启之间共享。合并保留较高奖牌，最近考查显示薄弱或降级时仍会提醒复习。
+- 没有目标列表的旧版地图首次写入时会先保存推断出的目标，包含独立节点。主文件存在缺失前置、循环依赖或无效掌握等级时会尝试读取备份。
+
 ## 安装
 
 需要 DeepSeek Harness 0.2.1 及以上、0.3.0 以下（桌面版、网页版都可以）。在 DSH 里新开一个对话，发送下面任意一种：
@@ -101,7 +109,7 @@ DeepSeek Harness 插件：说一句"我想学会拉格朗日中值定理"，AI �
 
 ```yaml
 - insert:
-    - id: techtree
+    - id: talenttree
       name: dsh-talent-tree
       config:
         dataFile: /绝对路径/knowledge.json
@@ -121,14 +129,14 @@ DeepSeek Harness 插件：说一句"我想学会拉格朗日中值定理"，AI �
 ### 模型能用的工具
 
 - `techtree_plan(goal_id, nodes[])`：生成或扩展天赋树，每个节点带 `hook`（钩子）。依赖不存在或成环时会报错让模型重来。
-- `techtree_record(node_id, level 0-3, weak?, evidence)`：记录掌握程度，必须写明证据（详情卡片里显示为「点亮依据」）。一次最多升一级。
+- `techtree_record(node_id, level 0-3, weak?, evidence, goal_id?)` 只记录当前会话已打开的目标内的知识点。必须写明证据，一次最多升一级。多个目标共用节点时请指定当前目标。
 - `techtree_view(goal_id?, map?)`：读取当前进度，带上 `goal_id` 可以把旧目标拉进当前对话；`map=true` 时附上整张知识地图的摘要，供规划时复用已有知识点。
 - `techtree_merge(from_id, into_id, reason)`：建议合并两个等价点，在左侧面板确认后应用。
-- `techtree_checkpoint(node_id, question)`：保存学习进度和下一道待回答的问题，供「继续学习」打开原对话。
+- `techtree_checkpoint(node_id, question, goal_id?)` 保存待回答的问题。当前对话打开了多个包含该节点的目标时，必须指定 `goal_id`。
 
 ### 数据流
 
-每次工具调用都把当前对话的完整天赋树快照写进工具结果的 `meta`，`techtree` 会话投影折叠这些结果并推给前端。所以侧边栏和对话记录永远一致，恢复、分叉对话也不会错乱。全局 `knowledge.json` 只负责跨对话共享掌握程度。
+规划、记录和查看目标时，工具结果的 `meta` 携带当前对话的天赋树快照，`techtree` 会话投影把快照推给前端。保存待答题时不替换快照。跨对话共享的目标、学习记录、合并和最近升级事件保存在 `knowledge.json`。
 
 ### 对模型上下文的影响
 

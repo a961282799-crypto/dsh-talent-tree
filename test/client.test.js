@@ -43,7 +43,7 @@ function collect(tree, pred, out = []) {
 }
 const text = tree => (tree === null ? '' : typeof tree === 'string' ? tree : Array.isArray(tree) ? tree.map(text).join('') : tree.children.map(text).join(''))
 
-async function loadClient(globals = {}) {
+async function loadClient(globals = {}, openSession) {
   let module
   const source = await readFile(new URL('../client.js', import.meta.url), 'utf8')
   const sandbox = { window: { __ModuleLoader__: { load: m => { module = m } } }, Date, Math, Object, Set, Array, String, Number, JSON, RegExp, Map, ...globals }
@@ -65,7 +65,7 @@ async function loadClient(globals = {}) {
     sidebarRight: { openTab: kind => registrations.opened.push(kind) },
     get: name => (name === 'uiWorkspace' ? {
       startSession: (ws, options) => registrations.started.push(options),
-      openSession: id => registrations.resumed.push(id),
+      openSession: openSession ?? (id => registrations.resumed.push(id)),
     } : undefined),
     slots: {
       inject: (_owner, cb) => cb(),
@@ -388,6 +388,11 @@ test('left panel: thumbnails, and a knowledge map with every goal and shared poi
     const badges = collect(map, el => el.props.className === 'tt-shared').map(text)
     assert.deepEqual(badges.sort(), ['🔗2', '🔗2'])
     assert.equal(collect(map, el => String(el.props.className).includes('tt-goal-node')).length, 2, 'both goals are marked')
+    const today = collect(map, el => el.props.className === 'tt-today')[0]
+    collect(today, el => el.tag === 'button')[0].props.onClick()
+    assert.match(registrations.started[0].prompt, /techtree_view.*goal_id: lagrange_mvt/)
+    collect(map, el => el.props.className === 'tt-review')[0].props.onClick()
+    assert.match(registrations.started[1].prompt, /techtree_view.*goal_id: lagrange_mvt/)
   } finally {
     stateImpl = defaultState
   }
@@ -427,4 +432,47 @@ test('continue opens the saved conversation, and today starts a separate focused
   collect(today, el => el.tag === 'button')[0].props.onClick()
   assert.match(registrations.started[0].prompt, /goal_id: lagrange_mvt/)
   assert.match(registrations.started[0].prompt, /derivative.*continuity.*extreme_value_theorem/)
+})
+
+test('a fully lit tree still recommends its weak point before the review date', async () => {
+  const { registrations } = await loadClient()
+  const body = registrations.slots.find(s => s.options.name === 'sidebar.right.pane.tab').component
+  const t = translate(registrations.dicts.techtree)
+  const lit = { ...snapshot, nodes: snapshot.nodes.map(n => ({ ...n, mastery: 1, reviewedAt: Date.now() })) }
+  const tree = render(fakeReact.createElement(body, { t, useProjection: () => lit }))
+  const rec = collect(tree, el => el.props['data-node'] && collect(el, e => e.props.className === 'tt-rec').length)
+  assert.deepEqual(rec.map(el => el.props['data-node']), ['derivative'])
+})
+
+test('the learner can choose another pending conversation; an unavailable chat falls back to a draft', async () => {
+  const goal = snapshot.goals[0]
+  const resume = { sessionId: 'first', nodeId: 'limit', at: 10, question: 'First question?',
+    alternatives: [{ sessionId: 'second', nodeId: 'continuity', at: 5, question: 'Second question?' }] }
+  const localStorage = storageWith({ [goal.id]: { goal, nodes: snapshot.nodes, at: 10, resume } })
+  const attempts = []
+  const { registrations } = await loadClient({ localStorage }, async id => {
+    attempts.push(id)
+    throw new Error('missing conversation')
+  })
+  const main = registrations.slots.find(s => s.options.name === 'main')
+  const t = translate(registrations.dicts.techtree)
+  const page = () => render(fakeReact.createElement(main.component, { t, ...main.options.inject() }))
+  const state = new Map()
+  let cursor = 0
+  stateImpl = init => {
+    const key = cursor++
+    return [state.has(key) ? state.get(key) : defaultState(init)[0], value => state.set(key, value)]
+  }
+  try {
+    const select = collect(page(), el => el.tag === 'select')[0]
+    assert.match(text(select), /First question.*Second question/)
+    const second = collect(select, el => el.tag === 'option')[1].props.value
+    select.props.onChange({ target: { value: second } })
+    cursor = 0
+    await collect(page(), el => el.tag === 'button' && text(el) === '继续学习')[0].props.onClick()
+    assert.deepEqual(attempts, ['second'])
+    assert.match(registrations.started[0].prompt, /goal_id: lagrange_mvt.*Second question/)
+  } finally {
+    stateImpl = defaultState
+  }
 })

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
-import { emptyStore } from './graph.js'
+import { emptyStore, findCycle, preserveLegacyGoals } from './graph.js'
 
 /** SQLite supplies an OS-released writer lock; knowledge.json remains the data file. */
 export function createStore(dataFile) {
@@ -18,7 +18,11 @@ export function createStore(dataFile) {
         const state = JSON.parse(raw)
         if (state?.version !== 1 || !state.nodes || Array.isArray(state.nodes)
           || typeof state.nodes !== 'object'
-          || Object.entries(state.nodes).some(([id, node]) => node?.id !== id || !Array.isArray(node.prerequisites))) {
+          || Object.entries(state.nodes).some(([id, node]) => node?.id !== id || id === 'constructor'
+            || !Array.isArray(node.prerequisites)
+            || node.prerequisites.some(p => typeof p !== 'string' || !Object.hasOwn(state.nodes, p))
+            || (node.mastery !== undefined && ![0, 1, 2, 3].includes(node.mastery)))
+          || findCycle(state.nodes)) {
           throw new Error('invalid knowledge map')
         }
         return { state, primary: path === file ? raw : null }
@@ -63,8 +67,9 @@ export function createStore(dataFile) {
           }
         }
         const { state, primary } = await load()
-        const changed = change(state)
-        if (changed === state) return state
+        const current = preserveLegacyGoals(state)
+        const changed = change(current)
+        if (changed === current) return current
         const next = { ...changed, revision: (state.revision ?? 0) + 1 }
         if (primary !== null) await replace(backup, primary)
         await replace(file, JSON.stringify(next, null, 1))

@@ -90,6 +90,10 @@ window.__ModuleLoader__.load({
       'prompt.continue': '然后告诉我现在最适合学哪个知识点，并开始带我学。',
       'prompt.return': '接着学「{name}」（{id}）。',
       'prompt.returnQuestion': '直接接着问我这道未答完的题：{question}',
+      'resume.pending': '未答题',
+      'resume.choose': '选择要继续的题目',
+      'prompt.owners': '保存问题和评分时请使用对应的 goal_id，分组如下：{groups}。',
+      'detail.lastCheck': '最近一次考查',
       'today.title': '今日学习',
       'today.start': '开始',
       'today.review': '复习 {list}',
@@ -208,6 +212,10 @@ window.__ModuleLoader__.load({
       'prompt.continue': 'Then tell me which point is best to learn now and start teaching me.',
       'prompt.return': 'Pick up at "{name}" ({id}). ',
       'prompt.returnQuestion': 'Ask me this unfinished question again: {question}',
+      'resume.pending': 'Pending question',
+      'resume.choose': 'Choose a question to resume',
+      'prompt.owners': 'Use these goal_id assignments for checkpoints and grading: {groups}. ',
+      'detail.lastCheck': 'Last check',
       'today.title': 'Today’s study',
       'today.start': 'Start',
       'today.review': 'Review {list}',
@@ -396,6 +404,10 @@ html.tt-grabbing,html.tt-grabbing *{-webkit-user-select:none!important;user-sele
 .tt-main{display:flex;flex-direction:column;gap:12px;padding:18px 20px 20px;min-width:0;overflow:hidden;position:relative}
 .tt-today,.tt-editor-actions{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
 .tt-today{font-size:12px}
+.tt-pending{display:flex;align-items:center;gap:8px;font-size:12px;min-width:0;color:var(--tt-fg2)}
+.tt-pending b{flex:none}
+.tt-pending span,.tt-pending select{flex:1;min-width:0;white-space:nowrap;text-overflow:ellipsis;overflow:hidden;color:var(--tt-fg);font:inherit}
+.tt-pending select{border:1px solid var(--tt-line);border-radius:7px;background:var(--tt-bg);padding:5px}
 .tt-today span{color:var(--tt-muted);flex:1}
 .tt-editor-backdrop{position:absolute;inset:0;z-index:50;display:grid;place-items:center;padding:16px;background:#14141f66}
 .tt-editor{width:min(460px,100%);max-height:100%;overflow:auto;padding:18px;border:1px solid var(--tt-line);border-radius:16px;background:var(--tt-bg);color:var(--tt-fg);display:grid;gap:10px}
@@ -894,16 +906,16 @@ span.tt-link-goal{cursor:default}
       return out
     }
 
-    /** The node to study next: the first step toward the first unfinished goal, else one due for review. */
-    function recommend(nodes, goalIds) {
-      const sinks = nodes.filter(n => !nodes.some(m => m.prerequisites.includes(n.id))).map(n => n.id)
-      for (const id of goalIds.length ? goalIds : sinks) {
+    /** Use the same weak/overdue ordering as today's task. */
+    function recommend(nodes, goalIds, now) {
+      const due = reviewQueue(nodes, now)
+      if (due.length) return due[0].id
+      const goals = goalIds.length ? goalIds : nodes.filter(n => !nodes.some(m => m.prerequisites.includes(n.id))).map(n => n.id)
+      for (const id of goals) {
         const route = learningRoute(nodes, id)
         if (route.length) return route[0]
       }
-      const now = Date.now()
-      const due = nodes.find(n => fading(n, now))
-      return due ? due.id : null
+      return null
     }
 
     const NODE_TYPES = ['concept', 'theorem', 'method', 'proof_idea', 'skill']
@@ -1706,7 +1718,7 @@ span.tt-link-goal{cursor:default}
           h('div', { className: 'tt-route-list' }, route.map((n, i) => h('button', { key: n.id, type: 'button', className: 'tt-route-step', onClick: () => onJump(n.id) }, h('b', null, i + 1), h(Rich, { text: n.name }))))) : null,
         links(t('detail.prereqs'), node.prerequisites.map(id => byId[id]).filter(Boolean)),
         links(t('detail.unlocks'), unlocks),
-        node.mastery >= 1 && node.evidence ? h('div', { className: 'tt-evidence' }, h('b', null, `${t('detail.evidence')}：`), h(Rich, { text: node.evidence })) : null,
+        node.mastery >= 1 && node.evidence ? h('div', { className: 'tt-evidence' }, h('b', null, `${t(node.weak ? 'detail.lastCheck' : 'detail.evidence')}：`), h(Rich, { text: node.evidence })) : null,
         alsoIn && alsoIn.length ? h('div', { className: 'tt-links tt-also' },
           h('span', null, `${t('detail.alsoIn')}：`),
           alsoIn.map(g => onOpenGoal
@@ -1761,7 +1773,7 @@ span.tt-link-goal{cursor:default}
       const now = Date.now()
       const byId = useMemo(() => Object.fromEntries(nodes.map(n => [n.id, n])), [nodes])
       const { coords, width, height } = useMemo(() => layout(nodes), [nodes])
-      const recommended = useMemo(() => recommend(nodes, [...goalIds]), [nodes, goalIds])
+      const recommended = useMemo(() => recommend(nodes, [...goalIds], now), [nodes, goalIds, Math.floor(now / 60000)])
       const current = selected && byId[selected] ? byId[selected] : null
       const routeIds = useMemo(() => (current && current.mastery < 1 ? learningRoute(nodes, current.id) : []), [nodes, current])
       const routeSteps = routeIds.length > 1 ? Object.fromEntries(routeIds.map((id, i) => [id, i])) : null
@@ -1940,8 +1952,12 @@ span.tt-link-goal{cursor:default}
     function Today({ t, nodes, goals, now, start }) {
       const due = reviewQueue(nodes, now).slice(0, 2)
       const byId = Object.fromEntries(nodes.map(node => [node.id, node]))
-      const next = goals.flatMap(goal => learningRoute(nodes, goal.id))
-        .find(id => stateOf(byId[id], byId) === 'available' && !due.some(n => n.id === id))
+      let next
+      for (const goal of goals) {
+        next = learningRoute(nodes, goal.id)
+          .find(id => stateOf(byId[id], byId) === 'available' && !byId[id].weak)
+        if (next) break
+      }
       const newPoint = next ? byId[next] : undefined
       const items = withIds => [
         due.length ? fill(t('today.review'), { list: due.map(n => withIds ? `${richToPlain(n.name)} (${n.id})` : richToPlain(n.name)).join(' · ') }) : '',
@@ -1950,7 +1966,7 @@ span.tt-link-goal{cursor:default}
       if (!due.length && !newPoint) return null
       return h('div', { className: 'tt-today' },
         h('b', null, t('today.title')), h('span', null, items(false)),
-        h('button', { className: 'tt-btn', type: 'button', onClick: () => start(fill(t('prompt.today'), { plan: items(true) })) }, t('today.start')))
+        h('button', { className: 'tt-btn', type: 'button', onClick: () => start(fill(t('prompt.today'), { plan: items(true) }), newPoint ? [...due, newPoint] : due) }, t('today.start')))
     }
 
     function NodeEditor({ t, mode, node, points, affected, suggestion, busy, error, onSave, onClose }) {
@@ -2013,10 +2029,13 @@ span.tt-link-goal{cursor:default}
       const start = text => props.startSession(text)
       const resumeIn = goal => text => start(`${fill(t('prompt.resume'), { goal: goal.name, goalId: goal.id })}${text}`)
       const resume = text => resumeIn(entry.goal)(text)
-      const returnToStudy = () => {
-        const checkpoint = entry.resume
+      const [selectedQuestion, selectQuestion] = useState('')
+      const pending = entry?.resume ? [entry.resume, ...(entry.resume.alternatives ?? [])] : []
+      const questionKey = c => JSON.stringify([entry.goal.id, c.sessionId, c.nodeId, c.at])
+      const checkpoint = pending.find(c => questionKey(c) === selectedQuestion) ?? pending[0]
+      const returnToStudy = async () => {
         const node = checkpoint && entry.nodes.find(n => n.id === checkpoint.nodeId)
-        if (node && props.openSession?.(checkpoint.sessionId)) return
+        if (node && await props.openSession?.(checkpoint.sessionId)) return
         const text = node ? fill(t('prompt.return'), { name: richToPlain(node.name), id: node.id }) : t('prompt.continue')
         resume(text + (node && checkpoint.question ? fill(t('prompt.returnQuestion'), { question: checkpoint.question }) : ''))
       }
@@ -2053,6 +2072,17 @@ span.tt-link-goal{cursor:default}
         const owners = node ? byNode[node.id] : null
         resumeIn(owners && owners.length ? owners[0] : entries[0].goal)(text)
       }
+      const startMapTasks = (text, tasks) => {
+        const groups = new Map()
+        for (const node of tasks) {
+          const owner = byNode[node.id][0]
+          if (!groups.has(owner)) groups.set(owner, [])
+          groups.get(owner).push(node.id)
+        }
+        const open = [...groups.keys()].map(goal => fill(t('prompt.resume'), { goal: goal.name, goalId: goal.id })).join(' ')
+        const assignments = [...groups].map(([goal, ids]) => `${goal.id} → ${ids.join(', ')}`).join(' / ')
+        start(`${open} ${fill(t('prompt.owners'), { groups: assignments })}${text}`)
+      }
       const syncText = sync.status === 'ok' ? `${t('sync.ok')} · ${ago(t, sync.at, now).trim()}` : t(`sync.${sync.status}`)
       const libItem = e => {
         const s = stats(e.nodes)
@@ -2079,8 +2109,8 @@ span.tt-link-goal{cursor:default}
       let main
       if (showMap) {
         main = h(React.Fragment, null,
-          h(Hero, { t, title: t('map.title'), nodes: allNodes, onReview: due => start(reviewPrompt(t, due)) }),
-          h(Today, { t, nodes: allNodes, goals: entries.map(e => e.goal), now, start }),
+          h(Hero, { t, title: t('map.title'), nodes: allNodes, onReview: due => startMapTasks(reviewPrompt(t, due), due) }),
+          h(Today, { t, nodes: allNodes, goals: entries.map(e => e.goal), now, start: startMapTasks }),
           h('div', { className: 'tt-map-hint' }, t('map.hint')),
           h(Stage, {
             key: MAP_ID, t, title: t('map.title'), nodes: allNodes, goalIds, act: mapAct, fitKey: `map:${allNodes.length}:${entries.length}`,
@@ -2090,8 +2120,15 @@ span.tt-link-goal{cursor:default}
         main = h(React.Fragment, null,
           h(Hero, {
             t, title: entry.goal.name, nodes: entry.nodes, onReview: due => resume(reviewPrompt(t, due)),
-            extra: h('button', { type: 'button', className: 'tt-btn tt-btn-primary', onClick: returnToStudy, title: entry.resume?.question }, t('action.continue')),
+            extra: h('button', { type: 'button', className: 'tt-btn tt-btn-primary', onClick: returnToStudy, title: checkpoint?.question }, t('action.continue')),
           }),
+          checkpoint?.question ? h('div', { className: 'tt-pending' },
+            h('b', null, t('resume.pending')),
+            pending.length > 1 ? h('select', {
+              'aria-label': t('resume.choose'), value: questionKey(checkpoint), title: checkpoint.question,
+              onChange: event => selectQuestion(event.target.value),
+            }, pending.map(c => h('option', { key: questionKey(c), value: questionKey(c) }, richToPlain(c.question))))
+              : h('span', { title: checkpoint.question }, richToPlain(checkpoint.question))) : null,
           h(Today, { t, nodes: entry.nodes, goals: [entry.goal], now, start: resume }),
           h(Stage, {
             key: entry.goal.id, t, title: entry.goal.name, nodes: entry.nodes, goalIds, act: resume, fitKey: `${entry.goal.id}:${entry.nodes.length}`,
@@ -2166,10 +2203,10 @@ span.tt-link-goal{cursor:default}
           const ws = workspace()
           if (ws && typeof ws.startSession === 'function') ws.startSession(undefined, { prompt, whenDraftExists: 'replace' })
         }
-        const openSession = id => {
+        const openSession = async id => {
           const ws = workspace()
           if (typeof id !== 'string' || typeof ws?.openSession !== 'function') return false
-          try { ws.openSession(id); return true } catch { return false }
+          try { return (await ws.openSession(id)) !== false } catch { return false }
         }
         ctx.effect(() => ctx.sidebarRightTabs.register({
           id: PLUGIN_ID,
